@@ -193,15 +193,16 @@ test('initiateDocumentUpload posts the camelCase plan request and reads the plan
 
   expect(plan.uploadId).toBe('u1')
   expect(plan.presignedUrls['2']).toBe('https://storage.example/p2')
-  expect(calls[0]!.url).toBe('https://api.example.com/api/v1/lite/rooms/room1/documents/initiate')
+  expect(calls[0]!.url).toBe('https://api.example.com/api/v1/lite/uploads/initiate')
   expect(JSON.parse(calls[0]!.init.body as string)).toEqual({
+    target: { kind: 'room_document', roomId: 'room1', folderPath: null },
     filename: 'x.pdf',
     fileSize: 10,
     contentType: 'application/octet-stream',
   })
 })
 
-test('completeDocumentUpload posts parts + hash + folder and reads the document', async () => {
+test('completeDocumentUpload posts the parts and reads the document', async () => {
   responder = () =>
     new Response(JSON.stringify({ id: 'd2', name: 'x.pdf', status: 'processing' }), {
       status: 201,
@@ -209,18 +210,12 @@ test('completeDocumentUpload posts parts + hash + folder and reads the document'
     })
   const client = new MageClient('https://api.example.com', 'k')
 
-  const doc = await client.completeDocumentUpload('room1', 'u1', {
-    parts: [{ partNumber: 1, etag: 'abc' }],
-    fileHash: 'deadbeef',
-    folderPath: 'Legal',
-  })
+  const doc = await client.completeDocumentUpload('u1', [{ partNumber: 1, etag: 'abc' }])
 
   expect(doc.id).toBe('d2')
-  expect(calls[0]!.url).toBe('https://api.example.com/api/v1/lite/rooms/room1/documents/u1/complete')
+  expect(calls[0]!.url).toBe('https://api.example.com/api/v1/lite/uploads/u1/complete')
   expect(JSON.parse(calls[0]!.init.body as string)).toEqual({
     parts: [{ partNumber: 1, etag: 'abc' }],
-    fileHash: 'deadbeef',
-    folderPath: 'Legal',
   })
 })
 
@@ -232,21 +227,21 @@ test('signDocumentUploadPart posts the part number and reads the fresh URL', asy
     })
   const client = new MageClient('https://api.example.com', 'k')
 
-  const signed = await client.signDocumentUploadPart('room1', 'u1', 3)
+  const signed = await client.signDocumentUploadPart('u1', 3)
 
   expect(signed.presignedUrl).toBe('https://storage.example/fresh')
-  expect(calls[0]!.url).toBe('https://api.example.com/api/v1/lite/rooms/room1/documents/u1/sign-part')
+  expect(calls[0]!.url).toBe('https://api.example.com/api/v1/lite/uploads/u1/sign-part')
   expect(JSON.parse(calls[0]!.init.body as string)).toEqual({ partNumber: 3 })
 })
 
-test('relayDocumentUploadPart PUTs the bytes to the room relay route and returns the unquoted ETag', async () => {
+test('relayDocumentUploadPart PUTs the bytes to the upload relay route and returns the unquoted ETag', async () => {
   responder = () => new Response(null, { status: 200, headers: { etag: '"relayed-3"' } })
   const client = new MageClient('https://api.example.com', 'k')
 
-  const etag = await client.relayDocumentUploadPart('room1', 'u1', 3, new TextEncoder().encode('abc'))
+  const etag = await client.relayDocumentUploadPart('u1', 3, new TextEncoder().encode('abc'))
 
   expect(etag).toBe('relayed-3')
-  expect(calls[0]!.url).toBe('https://api.example.com/api/v1/lite/rooms/room1/documents/u1/part/3')
+  expect(calls[0]!.url).toBe('https://api.example.com/api/v1/lite/uploads/u1/part/3')
   expect(calls[0]!.init.method).toBe('PUT')
   expect(calls[0]!.init.headers!['X-API-Key']).toBe('k')
   expect(calls[0]!.init.headers!['Content-Type']).toBe('application/octet-stream')
@@ -285,7 +280,7 @@ test('every call to the API names the CLI build in its User-Agent', async () => 
 
     await keyed.listDocuments('room1')
     await signedIn.getContext()
-    await keyed.relayDocumentUploadPart('room1', 'u1', 1, new Uint8Array(1))
+    await keyed.relayDocumentUploadPart('u1', 1, new Uint8Array(1))
     await fetchAuthConfig('https://api.example.com')
 
     expect(calls).toHaveLength(4)

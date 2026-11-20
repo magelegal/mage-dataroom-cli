@@ -89,6 +89,23 @@ test('a folder/name target downloads exactly one document', async () => {
   expect(fakeClient.getDocumentUrl).toHaveBeenCalledTimes(1)
 })
 
+test('a renamed document saves under the file name the server serves', async () => {
+  // The display name can hold a slash and lose its extension; the served
+  // file name keeps the upload's extension and has no separators.
+  fakeClient.listDocuments.mockImplementationOnce(async () => [
+    { id: 'd4', name: 'Board consent 3/15/2024', fileName: 'Board consent 3-15-2024.pdf', folderPath: null },
+    { id: 'd5', name: 'Bylaws', fileName: 'Bylaws.pdf', folderPath: 'Corporate' },
+    ...DOCS,
+  ] as DocumentSummary[])
+
+  await downloadCommand('.', dest, { json: true })
+
+  expect(readFileSync(join(dest, 'Board consent 3-15-2024.pdf'), 'utf8')).toBe('bytes-of-d4')
+  expect(readFileSync(join(dest, 'Corporate', 'Bylaws.pdf'), 'utf8')).toBe('bytes-of-d5')
+  // A server that sends no file name still gets the document's name.
+  expect(readFileSync(join(dest, 'Corporate', 'Charter.pdf'), 'utf8')).toBe('bytes-of-d1')
+})
+
 test('a partial failure downloads the rest and sets the exit code', async () => {
   globalThis.fetch = (async (url: unknown) => {
     const docId = String(url).split('/').at(-1)

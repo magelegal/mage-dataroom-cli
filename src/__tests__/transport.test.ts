@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -33,7 +32,6 @@ let filePath: string
     never slept: the tests assert the schedule, not the clock. */
 let pauses: number[]
 const FILE_CONTENT = Buffer.from('0123456789') // 10 bytes → 3 parts at chunkSize 4
-const FILE_SHA256 = createHash('sha256').update(FILE_CONTENT).digest('hex')
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -88,10 +86,10 @@ afterEach(() => {
 
 const item = () => ({ absPath: filePath, filename: 'x.pdf', folderPath: 'Legal' })
 
-test('uploadFileDirect slices per the plan, strips ETag quotes, and completes with hash + folder', async () => {
+test('uploadFileDirect names the folder at initiate, slices per the plan, strips ETag quotes, and completes', async () => {
   const putBodies: Buffer[] = []
   routes = [
-    ['/documents/initiate', () => json(plan())],
+    ['/uploads/initiate', () => json(plan())],
     [
       `${STORAGE}/part/`,
       (call) => {
@@ -99,7 +97,7 @@ test('uploadFileDirect slices per the plan, strips ETag quotes, and completes wi
         return new Response(null, { status: 200, headers: { etag: `"etag-${putBodies.length}"` } })
       },
     ],
-    ['/documents/u1/complete', () => json({ id: 'd1', name: 'x.pdf', status: 'processing' }, 201)],
+    ['/uploads/u1/complete', () => json({ id: 'd1', name: 'x.pdf', status: 'processing' }, 201)],
   ]
   const client = new MageClient(API, 'k')
 
@@ -114,7 +112,11 @@ test('uploadFileDirect slices per the plan, strips ETag quotes, and completes wi
       { partNumber: 2, etag: 'etag-2' },
       { partNumber: 3, etag: 'etag-3' },
     ],
-    fileHash: FILE_SHA256,
+  })
+  const initiate = calls.find((c) => c.url.includes('/uploads/initiate'))!
+  expect(JSON.parse(initiate.body as string).target).toEqual({
+    kind: 'room_document',
+    roomId: 'room1',
     folderPath: 'Legal',
   })
 })
@@ -122,7 +124,7 @@ test('uploadFileDirect slices per the plan, strips ETag quotes, and completes wi
 test('an expired part URL re-signs and retries instead of failing the file', async () => {
   let firstPut = true
   routes = [
-    ['/documents/initiate', () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/stale` } }))],
+    ['/uploads/initiate', () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/stale` } }))],
     [
       `${STORAGE}/part/stale`,
       () => {
@@ -132,7 +134,7 @@ test('an expired part URL re-signs and retries instead of failing the file', asy
     ],
     [`${STORAGE}/part/fresh`, () => new Response(null, { status: 200, headers: { etag: '"e1"' } })],
     ['/sign-part', () => json({ presignedUrl: `${STORAGE}/part/fresh`, expiresIn: 3600 })],
-    ['/documents/u1/complete', () => json({ id: 'd1', name: 'x.pdf', status: 'processing' }, 201)],
+    ['/uploads/u1/complete', () => json({ id: 'd1', name: 'x.pdf', status: 'processing' }, 201)],
   ]
   const client = new MageClient(API, 'k')
 
@@ -142,7 +144,7 @@ test('an expired part URL re-signs and retries instead of failing the file', asy
   expect(firstPut).toBe(false)
   expect(calls.some((c) => c.url.includes('/sign-part'))).toBe(true)
   // A 403 is storage answering, so the part stays on the direct road.
-  expect(calls.some((c) => c.url.includes('/documents/u1/part/'))).toBe(false)
+  expect(calls.some((c) => c.url.includes('/uploads/u1/part/'))).toBe(false)
   expect(isRelayPinned()).toBe(false)
   // A fresh URL fixes an expired one; there is nothing to wait out.
   expect(pauses).toEqual([])
@@ -151,7 +153,7 @@ test('an expired part URL re-signs and retries instead of failing the file', asy
 test('a part whose storage PUT gets no response is relayed through the API, and the run pins', async () => {
   const relayed: Array<{ url: string; body: string }> = []
   routes = [
-    ['/documents/initiate', () => json(plan())],
+    ['/uploads/initiate', () => json(plan())],
     [
       `${STORAGE}/part/`,
       () => {
@@ -159,13 +161,13 @@ test('a part whose storage PUT gets no response is relayed through the API, and 
       },
     ],
     [
-      '/rooms/room1/documents/u1/part/',
+      '/uploads/u1/part/',
       (call) => {
         relayed.push({ url: call.url, body: Buffer.from(call.body as Uint8Array).toString() })
         return new Response(null, { status: 200, headers: { etag: `"relay-${relayed.length}"` } })
       },
     ],
-    ['/documents/u1/complete', () => json({ id: 'd1', name: 'x.pdf', status: 'processing' }, 201)],
+    ['/uploads/u1/complete', () => json({ id: 'd1', name: 'x.pdf', status: 'processing' }, 201)],
   ]
   const client = new MageClient(API, 'k')
 
@@ -179,9 +181,9 @@ test('a part whose storage PUT gets no response is relayed through the API, and 
     `${STORAGE}/part/1`,
   ])
   expect(relayed).toEqual([
-    { url: `${API}/api/v1/lite/rooms/room1/documents/u1/part/1`, body: '0123' },
-    { url: `${API}/api/v1/lite/rooms/room1/documents/u1/part/2`, body: '4567' },
-    { url: `${API}/api/v1/lite/rooms/room1/documents/u1/part/3`, body: '89' },
+    { url: `${API}/api/v1/lite/uploads/u1/part/1`, body: '0123' },
+    { url: `${API}/api/v1/lite/uploads/u1/part/2`, body: '4567' },
+    { url: `${API}/api/v1/lite/uploads/u1/part/3`, body: '89' },
   ])
   const complete = calls.find((c) => c.url.includes('/complete'))!
   expect(JSON.parse(complete.body as string).parts).toEqual([
@@ -194,7 +196,7 @@ test('a part whose storage PUT gets no response is relayed through the API, and 
 test('a relayed part that also gets no response unpins and tries storage again', async () => {
   let relayAttempts = 0
   routes = [
-    ['/documents/initiate', () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/1` } }))],
+    ['/uploads/initiate', () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/1` } }))],
     [
       `${STORAGE}/part/1`,
       () => {
@@ -206,13 +208,13 @@ test('a relayed part that also gets no response unpins and tries storage again',
       },
     ],
     [
-      '/rooms/room1/documents/u1/part/',
+      '/uploads/u1/part/',
       () => {
         relayAttempts += 1
         throw new TypeError('fetch failed')
       },
     ],
-    ['/documents/u1/complete', () => json({ id: 'd1', name: 'x.pdf', status: 'processing' }, 201)],
+    ['/uploads/u1/complete', () => json({ id: 'd1', name: 'x.pdf', status: 'processing' }, 201)],
   ]
   const client = new MageClient(API, 'k')
 
@@ -224,7 +226,7 @@ test('a relayed part that also gets no response unpins and tries storage again',
 })
 
 test('an API-side failure propagates', async () => {
-  routes = [['/documents/initiate', () => json({ detail: 'File size exceeds the limit' }, 422)]]
+  routes = [['/uploads/initiate', () => json({ detail: 'File size exceeds the limit' }, 422)]]
   const client = new MageClient(API, 'k')
 
   try {
@@ -239,14 +241,14 @@ test('an API-side failure propagates', async () => {
 
 test('a relay the API refuses fails the file with the API verdict', async () => {
   routes = [
-    ['/documents/initiate', () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/1` } }))],
+    ['/uploads/initiate', () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/1` } }))],
     [
       `${STORAGE}/part/1`,
       () => {
         throw new TypeError('fetch failed')
       },
     ],
-    ['/rooms/room1/documents/u1/part/', () => json({ detail: 'Upload session is gone' }, 410)],
+    ['/uploads/u1/part/', () => json({ detail: 'Upload session is gone' }, 410)],
   ]
   const client = new MageClient(API, 'k')
 
@@ -261,7 +263,7 @@ test('a relay the API refuses fails the file with the API verdict', async () => 
 
 test('exhausted part retries fail the file with the last storage verdict', async () => {
   routes = [
-    ['/documents/initiate', () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/1` } }))],
+    ['/uploads/initiate', () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/1` } }))],
     [`${STORAGE}/part/1`, () => new Response(null, { status: 500 })],
   ]
   const client = new MageClient(API, 'k')
@@ -287,7 +289,7 @@ function refused(): TypeError {
 
 test('when storage and the relay both get no response, the file fails in plain words', async () => {
   routes = [
-    ['/documents/initiate', () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/1` } }))],
+    ['/uploads/initiate', () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/1` } }))],
     [
       `${STORAGE}/part/1`,
       () => {
@@ -295,7 +297,7 @@ test('when storage and the relay both get no response, the file fails in plain w
       },
     ],
     [
-      '/rooms/room1/documents/u1/part/',
+      '/uploads/u1/part/',
       () => {
         throw refused()
       },
@@ -318,7 +320,7 @@ test('when storage and the relay both get no response, the file fails in plain w
   // after a pause.
   expect(calls.filter((c) => c.method === 'PUT').map((c) => c.url)).toEqual([
     `${STORAGE}/part/1`,
-    `${API}/api/v1/lite/rooms/room1/documents/u1/part/1`,
+    `${API}/api/v1/lite/uploads/u1/part/1`,
     `${STORAGE}/part/1`,
   ])
   expect(pauses).toEqual([500])
@@ -330,7 +332,7 @@ test('a storage answer outlives a later try that got no response at all', async 
   let storageCalls = 0
   routes = [
     [
-      '/documents/initiate',
+      '/uploads/initiate',
       () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/1` } })),
     ],
     [
@@ -353,7 +355,7 @@ test('a storage answer outlives a later try that got no response at all', async 
 test('a relay server error that never clears fails with the relay sentence', async () => {
   routes = [
     [
-      '/documents/initiate',
+      '/uploads/initiate',
       () => json(plan({ totalParts: 1, presignedUrls: { '1': `${STORAGE}/part/1` } })),
     ],
     [
@@ -362,7 +364,7 @@ test('a relay server error that never clears fails with the relay sentence', asy
         throw new TypeError('fetch failed')
       },
     ],
-    ['/rooms/room1/documents/u1/part/', () => json({ detail: 'The relay is busy. Try again soon.' }, 503)],
+    ['/uploads/u1/part/', () => json({ detail: 'The relay is busy. Try again soon.' }, 503)],
   ]
   const client = new MageClient(API, 'k')
 

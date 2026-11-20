@@ -56,7 +56,8 @@ export interface ResolvedSettings {
   oauth?: StoredOAuth
 }
 
-function configDir(): string {
+/** The folder holding the CLI's own config (and so its credentials). */
+export function configDir(): string {
   const base = process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), '.config')
   return join(base, 'mage')
 }

@@ -10,16 +10,17 @@
  * it, organize it, and read it; removing deal documents stays a human
  * decision in the CLI (`mage rm`) or the web app.
  */
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { join, resolve as resolvePath, sep } from 'node:path'
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve as resolvePath, sep } from 'node:path'
 import type { DocumentSummary } from '../../client'
+import { configDir } from '../../config'
 import { buildContext, CliError, type RunContext } from '../../context'
 import { McpServer, type McpTool } from '../../mcp'
 import { collectUploads, joinFolder, type UploadItem } from '../../walk'
-import { safeLocalPath } from './download'
+import { documentFileName, safeLocalPath } from './download'
 import { attachToItem } from './readiness'
 import { resolveDocument } from './rm'
-import { uploadFile, wasAlreadyThere } from './transport'
+import { uploadFile } from './transport'
 
 // Matches the CLI upload path: bounded parallelism, never one-at-a-time.
 const CONCURRENCY = 5
@@ -27,6 +28,40 @@ const CONCURRENCY = 5
 // Baked in at build time (tsup `define`); undefined under the test runner.
 declare const __VERSION__: string
 const VERSION = typeof __VERSION__ === 'undefined' ? '0.0.0-dev' : __VERSION__
+
+/**
+ * Resolve a local path through symlinks, so a link can't hide where it points.
+ * A folder that doesn't exist yet resolves through its nearest existing
+ * parent, with the missing part appended as written.
+ */
+function realLocalPath(p: string): string {
+  let head = resolvePath(p)
+  const missing: string[] = []
+  for (;;) {
+    try {
+      return join(realpathSync(head), ...missing)
+    } catch {
+      const parent = dirname(head)
+      if (parent === head) return resolvePath(p)
+      missing.unshift(basename(head))
+      head = parent
+    }
+  }
+}
+
+/**
+ * Why an agent may not read from or write to this local path, or null when it
+ * may. Hidden files and folders (`~/.ssh`, a `.env`) and the CLI's own config
+ * folder are off limits to an agent: it could be steered there by text it
+ * reads, and the person never sees it happen. The `mage upload` command a
+ * person types is unaffected.
+ */
+function offLimitsToAgent(realPath: string): 'settings' | 'hidden' | null {
+  const settings = realLocalPath(configDir())
+  if (realPath === settings || realPath.startsWith(settings + sep)) return 'settings'
+  if (realPath.split(sep).some((segment) => segment.startsWith('.'))) return 'hidden'
+  return null
+}
 
 /** Trim a document row to what an agent needs to act on it. */
 function summarize(doc: DocumentSummary) {
@@ -56,6 +91,7 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
   return [
     {
       name: 'list_documents',
+      annotations: { readOnlyHint: true },
       description:
         'List the documents in the data room with their folder, processing status, category, and index number. Optionally scope to one folder (and its subfolders).',
       inputSchema: {
@@ -76,8 +112,9 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
     },
     {
       name: 'upload_documents',
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       description:
-        'Upload local files or whole directories into the data room, mirroring directory structure. Optionally place them in a folder and/or attach them to a readiness checklist item. Running it again is safe: a file the room already holds is left as it is and comes back with `alreadyThere: true`, counted in `alreadyThere`.',
+        "Upload local files or whole directories into the data room, mirroring directory structure. Optionally place them in a folder and/or attach them to a readiness checklist item. Running it again uploads the files again: a file the room already holds becomes a copy of it, read once, in the folder it was sent to. Hidden files and folders, and the CLI's settings folder, are refused, and a folder's hidden entries are skipped.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -99,18 +136,33 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
         if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === 'string')) {
           throw new CliError('`paths` must be a non-empty array of file or directory paths.')
         }
-        const { client, roomId } = await context()
         const toFolder = joinFolder(typeof args.folder === 'string' ? args.folder : null)
 
+        // Every path is checked, and every file found, before the room is
+        // resolved: a refused path stops the whole call with nothing sent.
         const items: UploadItem[] = []
         for (const p of paths) {
+          let real: string
           try {
-            items.push(...collectUploads(p, toFolder))
+            real = realpathSync(p)
+          } catch (err) {
+            throw new CliError(`Cannot read "${p}": ${(err as Error).message}`)
+          }
+          const refusal = offLimitsToAgent(real)
+          if (refusal === 'settings') {
+            throw new CliError(`An agent can't upload the CLI's settings folder: "${p}".`)
+          }
+          if (refusal === 'hidden') {
+            throw new CliError(`An agent can't upload hidden files or folders: "${p}". Use \`mage upload\`.`)
+          }
+          try {
+            items.push(...collectUploads(real, toFolder, { skipHidden: true }))
           } catch (err) {
             throw new CliError(`Cannot read "${p}": ${(err as Error).message}`)
           }
         }
         if (items.length === 0) throw new CliError('No files found to upload.')
+        const { client, roomId } = await context()
 
         // Fail fast on a bad checklist item id — before any bytes move.
         const itemId = typeof args.itemId === 'string' ? args.itemId : undefined
@@ -126,7 +178,6 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
           folder: string | null
           ok: boolean
           documentId?: string
-          alreadyThere?: boolean
           error?: string
         }[] = []
         for (let i = 0; i < items.length; i += CONCURRENCY) {
@@ -143,9 +194,6 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
                 folder: item.folderPath,
                 ok: true,
                 documentId: s.value.id,
-                // Same answer `mage upload --json` reports: a re-run is safe,
-                // and this tells the agent which files it had already sent.
-                alreadyThere: wasAlreadyThere(s.value),
               })
             } else {
               const error = s.reason instanceof Error ? s.reason.message : String(s.reason)
@@ -167,7 +215,6 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
         return {
           uploaded: uploadedIds.length,
           failed: results.length - uploadedIds.length,
-          alreadyThere: results.filter((r) => r.alreadyThere).length,
           ...(attachedToItem ? { attachedToItem } : {}),
           results,
         }
@@ -175,6 +222,7 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
     },
     {
       name: 'get_readiness',
+      annotations: { readOnlyHint: true },
       description:
         "The room's readiness checklist (gap analysis): every expected item with its status (present, partial, missing, not_applicable), attached documents, and a hint for what fills it. `computed` is false until the first documents arrive.",
       inputSchema: { type: 'object', properties: {} },
@@ -185,6 +233,7 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
     },
     {
       name: 'attach_to_checklist_item',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       description:
         'Attach already-uploaded documents to a readiness checklist item (additive: existing attachments are kept). Documents may be referenced by id, name, or folder/name.',
       inputSchema: {
@@ -220,6 +269,7 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
     },
     {
       name: 'create_folder',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       description: 'Create an empty folder in the room (e.g. "01-Corporate/Charters"). Idempotent.',
       inputSchema: {
         type: 'object',
@@ -237,8 +287,9 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
     },
     {
       name: 'download_document',
+      annotations: { readOnlyHint: false },
       description:
-        'Download one document to a local directory and return the saved path. Requires the key to carry the Download permission; every download lands on the room audit trail.',
+        "Download one document to a local directory and return the saved path. Requires the key to carry the Download permission; every download lands on the room audit trail. A hidden folder, or the CLI's settings folder, is refused as the destination.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -250,19 +301,32 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
       handler: async (args) => {
         const target = args.document
         if (typeof target !== 'string' || !target) throw new CliError('`document` is required.')
+        const chosen = typeof args.destDir === 'string' && args.destDir ? args.destDir : null
+        const destDir = chosen ?? '.'
+        // A folder the agent chose is checked before the room is asked for
+        // anything. It may not exist yet, so it resolves through its nearest
+        // existing parent.
+        if (chosen) {
+          const refusal = offLimitsToAgent(realLocalPath(chosen))
+          if (refusal === 'settings') {
+            throw new CliError(`An agent can't download into the CLI's settings folder: "${destDir}". Choose another folder.`)
+          }
+          if (refusal === 'hidden') {
+            throw new CliError(`An agent can't download into a hidden folder: "${destDir}". Choose another folder.`)
+          }
+        }
         const { client, roomId } = await context()
         const docs = await client.listDocuments(roomId)
         const doc = resolveDocument(docs, target)
         const { url } = await client.getDocumentUrl(roomId, doc.id)
         const res = await fetch(url)
         if (!res.ok) throw new CliError(`Download failed (HTTP ${res.status}).`)
-        const destDir = typeof args.destDir === 'string' && args.destDir ? args.destDir : '.'
         mkdirSync(destDir, { recursive: true })
         // A document's name comes from whoever put it in the room, and a name
         // the server stores may hold path separators or an absolute prefix.
         // Strip it to a bare filename, then prove the result still sits under
         // the folder the caller chose before anything touches the disk.
-        const safeName = safeLocalPath(null, doc.name) || doc.id
+        const safeName = safeLocalPath(null, documentFileName(doc)) || doc.id
         const root = resolvePath(destDir)
         const savedTo = join(destDir, safeName)
         if (resolvePath(savedTo) !== root && !resolvePath(savedTo).startsWith(root + sep)) {

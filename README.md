@@ -201,7 +201,7 @@ Beyond readiness, the same key drives the whole room: `mage ls --json` to read t
 }
 ```
 
-Tools: `list_documents`, `upload_documents` (files or whole directories, optionally attached to a checklist item), `get_readiness`, `attach_to_checklist_item`, `create_folder`, and `download_document` (needs the Download permission). Deletion is deliberately not exposed — an agent fills, organizes, and reads a room; removing deal documents stays a human decision.
+Tools: `list_documents`, `upload_documents` (files or whole directories, optionally attached to a checklist item), `get_readiness`, `attach_to_checklist_item`, `create_folder`, and `download_document` (needs the Download permission). Deletion is deliberately not exposed — an agent fills, organizes, and reads a room; removing deal documents stays a human decision. An agent also can't upload from, or download into, a hidden folder (`~/.ssh`, a `.env` file) or the CLI's settings folder, and a folder it uploads goes without its hidden files; `mage upload` typed by a person is unchanged.
 
 ## What a key can and cannot do
 

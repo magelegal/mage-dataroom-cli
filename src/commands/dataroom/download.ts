@@ -41,6 +41,12 @@ export function safeLocalPath(folderPath: string | null, name: string): string {
   return join(...parts)
 }
 
+/** The name a downloaded document is saved under: the file name the server
+    serves when it sends one, else the document's name (older servers). */
+export function documentFileName(doc: Pick<DocumentSummary, 'name' | 'fileName'>): string {
+  return doc.fileName || doc.name
+}
+
 /** De-collide identical local paths ("a.pdf" → "a (2).pdf") so parallel writes
     of same-named docs in one folder can't clobber each other. */
 function dedupe(seen: Set<string>, path: string): string {
@@ -148,7 +154,7 @@ export async function downloadCommand(
     if (stripPrefix && folder) {
       folder = folder === stripPrefix ? null : folder.slice(stripPrefix.length + 1)
     }
-    return { doc, relPath: dedupe(seen, safeLocalPath(folder, doc.name)) }
+    return { doc, relPath: dedupe(seen, safeLocalPath(folder, documentFileName(doc))) }
   })
 
   output.info(`Downloading ${items.length} file${items.length === 1 ? '' : 's'} to ${destRoot}…`)

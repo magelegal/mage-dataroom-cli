@@ -36,8 +36,14 @@ export function joinFolder(...parts: (string | null | undefined)[]): string | nu
 /**
  * Expand one input path (file or directory) into upload items. Files land in
  * `toFolder`; a directory's files mirror its subtree beneath `toFolder`.
+ * `skipHidden` drops dot-entries during the walk; the `mage upload` command
+ * leaves it off.
  */
-export function collectUploads(inputPath: string, toFolder: string | null): UploadItem[] {
+export function collectUploads(
+  inputPath: string,
+  toFolder: string | null,
+  opts: { skipHidden?: boolean } = {},
+): UploadItem[] {
   const st = statSync(inputPath) // ENOENT here surfaces as a clear per-path error upstream
 
   if (st.isFile()) {
@@ -52,6 +58,10 @@ export function collectUploads(inputPath: string, toFolder: string | null): Uplo
       // directory is not descended into either, so a `__MACOSX` tree costs
       // one check rather than an upload per stub.
       if (isJunkSegment(entry.name)) continue
+      // An agent's walk (the MCP server) also passes every dot-entry by, and
+      // never descends into a hidden directory: an agent cannot see what you
+      // meant to keep out of sight, so it never sends it.
+      if (opts.skipHidden && entry.name.startsWith('.')) continue
       const abs = join(dir, entry.name)
       if (entry.isDirectory()) {
         walk(abs, joinFolder(relFolder, entry.name))

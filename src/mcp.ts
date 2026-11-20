@@ -20,12 +20,22 @@ import { createInterface } from 'node:readline'
 const SUPPORTED_PROTOCOL_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18']
 const LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[SUPPORTED_PROTOCOL_VERSIONS.length - 1]!
 
+/** The standard MCP tool annotations: hints a client uses to decide which
+ *  calls it may run without asking the person first. */
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean
+  destructiveHint?: boolean
+  idempotentHint?: boolean
+  openWorldHint?: boolean
+}
+
 /** One callable tool: JSON Schema in, JSON-serializable result out.
  *  A thrown Error becomes an `isError` tool result (not a protocol error). */
 export interface McpTool {
   name: string
   description: string
   inputSchema: Record<string, unknown>
+  annotations?: McpToolAnnotations
   handler: (args: Record<string, unknown>) => Promise<unknown>
 }
 
@@ -85,6 +95,7 @@ export class McpServer {
             name: t.name,
             description: t.description,
             inputSchema: t.inputSchema,
+            ...(t.annotations ? { annotations: t.annotations } : {}),
           })),
         })
       case 'tools/call': {

@@ -18,8 +18,6 @@
  * machine that is simply offline fails both roads alike. A storage answer,
  * such as a 403 for an expired URL, is never that evidence: it re-signs.
  */
-import { createHash } from 'node:crypto'
-import { createReadStream } from 'node:fs'
 import { open, stat } from 'node:fs/promises'
 import { ApiError, type DocumentSummary, type DocUploadPart, type MageClient } from '../../client'
 import { formatBytes, type UploadItem } from '../../walk'
@@ -83,26 +81,17 @@ export function resetRelayPin(): void {
   relayPinned = false
 }
 
-/** SHA-256 hex digest, streamed so the file is never whole in memory. The
-    server records it at complete so content dedup matches immediately. */
-async function hashFile(absPath: string): Promise<string> {
-  const hash = createHash('sha256')
-  for await (const chunk of createReadStream(absPath)) hash.update(chunk as Buffer)
-  return hash.digest('hex')
-}
-
 /** One attempt on the relay road. Returns the ETag, or the reason to try
     again. A verdict the API issued (a 410 for a forgotten session, a 413)
     is final and propagates; a relay that got no response unpins the run. */
 async function relayOnce(
   client: MageClient,
-  roomId: string,
   uploadId: string,
   partNumber: number,
   body: Uint8Array,
 ): Promise<{ etag: string } | { retry: PartFailure }> {
   try {
-    return { etag: await client.relayDocumentUploadPart(roomId, uploadId, partNumber, body) }
+    return { etag: await client.relayDocumentUploadPart(uploadId, partNumber, body) }
   } catch (err) {
     if (!(err instanceof ApiError)) throw err
     if (err.status === 0) {
@@ -119,7 +108,6 @@ async function relayOnce(
     part's ETag. */
 async function putPart(
   client: MageClient,
-  roomId: string,
   uploadId: string,
   partNumber: number,
   url: string | undefined,
@@ -141,7 +129,7 @@ async function putPart(
     }
     waitFirst = true
     if (relayPinned) {
-      const relayed = await relayOnce(client, roomId, uploadId, partNumber, body)
+      const relayed = await relayOnce(client, uploadId, partNumber, body)
       if ('etag' in relayed) return relayed.etag
       fail(relayed.retry)
       continue
@@ -149,7 +137,7 @@ async function putPart(
     if (!partUrl) {
       // Missing or expired URL — ask the API for a fresh one. An API failure
       // here propagates.
-      partUrl = (await client.signDocumentUploadPart(roomId, uploadId, partNumber)).presignedUrl
+      partUrl = (await client.signDocumentUploadPart(uploadId, partNumber)).presignedUrl
     }
     let res: Response
     try {
@@ -186,10 +174,10 @@ export async function uploadFileDirect(
   item: UploadItem,
 ): Promise<DocumentSummary> {
   const { size } = await stat(item.absPath)
-  const fileHash = await hashFile(item.absPath)
   const plan = await client.initiateDocumentUpload(roomId, {
     filename: item.filename,
     fileSize: size,
+    folderPath: item.folderPath,
   })
 
   const parts: DocUploadPart[] = []
@@ -209,7 +197,6 @@ export async function uploadFileDirect(
       }
       const etag = await putPart(
         client,
-        roomId,
         plan.uploadId,
         partNumber,
         plan.presignedUrls[String(partNumber)],
@@ -221,18 +208,7 @@ export async function uploadFileDirect(
     await handle.close()
   }
 
-  return client.completeDocumentUpload(roomId, plan.uploadId, {
-    parts,
-    fileHash,
-    folderPath: item.folderPath,
-  })
-}
-
-/** Did the room already hold this file (same folder, name and bytes), so the
-    upload made no new row? Read from the server's answer at complete; a server
-    that never says reads as a new upload. */
-export function wasAlreadyThere(doc: DocumentSummary): boolean {
-  return doc.placement === 'existing'
+  return client.completeDocumentUpload(plan.uploadId, parts)
 }
 
 /** Upload one file, refusing an empty or over-ceiling file before any request. */

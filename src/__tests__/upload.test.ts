@@ -3,24 +3,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Coverage, DocumentSummary } from '../client'
-import { alreadyThereLine, uploadCommand } from '../commands/dataroom/upload'
-
-test('says how many files were already there, plural', () => {
-  expect(alreadyThereLine(2)).toBe('2 files were already there.')
-  expect(alreadyThereLine(10)).toBe('10 files were already there.')
-})
-
-test('says it in the singular for one file', () => {
-  expect(alreadyThereLine(1)).toBe('1 file was already there.')
-})
-
-test('says nothing when every file was new', () => {
-  expect(alreadyThereLine(0)).toBeNull()
-})
+import { uploadCommand } from '../commands/dataroom/upload'
 
 // ── The whole command against a stubbed API ────────────────────────────────
-//
-// The room answers `old.pdf` as already there and `new.pdf` as created.
 
 const ENV_KEYS = ['MAGE_API_KEY', 'MAGE_ROOM_ID', 'MAGE_API_URL', 'XDG_CONFIG_HOME']
 const savedEnv: Record<string, string | undefined> = {}
@@ -44,7 +29,6 @@ function landed(name: string): DocumentSummary {
     version: 1,
     externalSource: null,
     createdAt: '2026-01-01T00:00:00Z',
-    placement: name === 'old.pdf' ? 'existing' : 'created',
   }
 }
 
@@ -89,7 +73,7 @@ beforeEach(() => {
   // complete call knows which file it assembles.
   globalThis.fetch = (async (url: unknown, init?: { method?: string; body?: unknown }) => {
     const path = String(url)
-    if (path.endsWith('/rooms/room1/documents/initiate') && init?.method === 'POST') {
+    if (path.endsWith('/uploads/initiate') && init?.method === 'POST') {
       const { filename } = JSON.parse(String(init.body)) as { filename: string }
       return json({
         uploadId: filename,
@@ -103,7 +87,7 @@ beforeEach(() => {
     if (path.startsWith('https://storage.example/') && init?.method === 'PUT') {
       return new Response(null, { status: 200, headers: { etag: '"e1"' } })
     }
-    const complete = path.match(/\/rooms\/room1\/documents\/([^/]+)\/complete$/)
+    const complete = path.match(/\/uploads\/([^/]+)\/complete$/)
     if (complete && init?.method === 'POST') {
       const uploadId = complete[1]
       if (uploadId === undefined) throw new Error(`complete path carries no upload id: ${path}`)
@@ -139,23 +123,22 @@ function lines(): string[] {
   return stderr.join('').split('\n').filter((line) => line.trim() !== '')
 }
 
-test('the already-there count is the last line, after the checklist line', async () => {
+test('every file sent is reported as uploaded, and attached to the checklist item', async () => {
   await uploadCommand([dir], { forItem: 'item-1' })
 
   const printed = lines()
-  expect(printed.at(-1)).toBe('1 file was already there.')
+  expect(printed.some((line) => line.includes('Uploaded 2/2'))).toBe(true)
   expect(printed.some((line) => line.includes('Attached 2 documents to "Charter"'))).toBe(true)
 })
 
-test('--json names each file the room already held, and the count', async () => {
+test('--json names each file it uploaded and the document it became', async () => {
   await uploadCommand([dir], { json: true })
 
   const payload = JSON.parse(stdout.join('')) as {
-    alreadyThere: number
-    results: { file: string; alreadyThere: boolean }[]
+    uploaded: number
+    results: { file: string; documentId: string }[]
   }
-  expect(payload.alreadyThere).toBe(1)
-  const byFile = Object.fromEntries(payload.results.map((r) => [r.file, r.alreadyThere]))
-  expect(byFile).toEqual({ [join(dir, 'old.pdf')]: true, [join(dir, 'new.pdf')]: false })
-  expect(lines().some((line) => line.includes('already there'))).toBe(false)
+  expect(payload.uploaded).toBe(2)
+  const byFile = Object.fromEntries(payload.results.map((r) => [r.file, r.documentId]))
+  expect(byFile).toEqual({ [join(dir, 'old.pdf')]: 'doc-old.pdf', [join(dir, 'new.pdf')]: 'doc-new.pdf' })
 })

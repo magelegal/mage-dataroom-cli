@@ -14,6 +14,10 @@
 export interface DocumentSummary {
   id: string
   name: string
+  /** The file name the server serves this document under: a renamed
+   *  document keeps its upload's extension and has no path separators.
+   *  Absent from servers that predate the field. */
+  fileName?: string
   status: string
   processingPhase: string | null
   folderPath: string | null
@@ -276,13 +280,16 @@ export class MageClient {
 
   // ── Direct-to-S3 multipart upload (the bytes never transit the API) ──────
 
-  /** Begin a direct-to-S3 multipart upload; returns the full presigned plan. */
+  /** Begin a direct-to-S3 multipart upload of one document into a room's
+      folder (`folderPath`; null or omitted is the room's top level). Returns
+      the full presigned plan. */
   initiateDocumentUpload(
     roomId: string,
-    file: { filename: string; fileSize: number; contentType?: string },
+    file: { filename: string; fileSize: number; contentType?: string; folderPath?: string | null },
   ): Promise<DocUploadPlan> {
-    return this.request<DocUploadPlan>('POST', `/rooms/${roomId}/documents/initiate`, {
+    return this.request<DocUploadPlan>('POST', '/uploads/initiate', {
       json: {
+        target: { kind: 'room_document', roomId, folderPath: file.folderPath ?? null },
         filename: file.filename,
         fileSize: file.fileSize,
         contentType: file.contentType || 'application/octet-stream',
@@ -292,13 +299,12 @@ export class MageClient {
 
   /** Re-presign one part whose URL expired (or was missing) mid-upload. */
   signDocumentUploadPart(
-    roomId: string,
     uploadId: string,
     partNumber: number,
   ): Promise<{ presignedUrl: string; expiresIn: number }> {
     return this.request<{ presignedUrl: string; expiresIn: number }>(
       'POST',
-      `/rooms/${roomId}/documents/${uploadId}/sign-part`,
+      `/uploads/${uploadId}/sign-part`,
       { json: { partNumber } },
     )
   }
@@ -308,7 +314,6 @@ export class MageClient {
       it to the same upload and answers with the part's ETag, returned here
       unquoted, as the direct path returns it. */
   async relayDocumentUploadPart(
-    roomId: string,
     uploadId: string,
     partNumber: number,
     body: Uint8Array,
@@ -316,7 +321,7 @@ export class MageClient {
     let res: Response
     try {
       res = await fetch(
-        `${this.baseUrl}${API_PREFIX}/rooms/${roomId}/documents/${uploadId}/part/${partNumber}`,
+        `${this.baseUrl}${API_PREFIX}/uploads/${uploadId}/part/${partNumber}`,
         {
           method: 'PUT',
           headers: { ...this.baseHeaders(), 'Content-Type': 'application/octet-stream' },
@@ -332,19 +337,13 @@ export class MageClient {
     return etag
   }
 
-  /** Assemble the uploaded parts and create the room document. `fileHash` is
-      the SHA-256 hex digest of the file, so content dedup works exactly as it
-      does on the whole-file POST (where the server hashes the body itself). */
-  completeDocumentUpload(
-    roomId: string,
-    uploadId: string,
-    body: { parts: DocUploadPart[]; fileHash?: string; folderPath?: string | null },
-  ): Promise<DocumentSummary> {
-    return this.request<DocumentSummary>(
-      'POST',
-      `/rooms/${roomId}/documents/${uploadId}/complete`,
-      { json: { parts: body.parts, fileHash: body.fileHash, folderPath: body.folderPath ?? null } },
-    )
+  /** Assemble the uploaded parts and create the room document, in the
+      folder named at initiate. The server hashes the stored file itself, so
+      content dedup needs nothing from the client. */
+  completeDocumentUpload(uploadId: string, parts: DocUploadPart[]): Promise<DocumentSummary> {
+    return this.request<DocumentSummary>('POST', `/uploads/${uploadId}/complete`, {
+      json: { parts },
+    })
   }
 
   createFolder(roomId: string, folderPath: string): Promise<FolderSet> {

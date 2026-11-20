@@ -2,7 +2,7 @@ import { buildContext, CliError } from '../../context'
 import * as output from '../../output'
 import { collectUploads, joinFolder, type UploadItem } from '../../walk'
 import { attachToItem, report as reportAttachment } from './readiness'
-import { uploadFile, wasAlreadyThere } from './transport'
+import { uploadFile } from './transport'
 
 // Upload files in bounded parallel batches — never one-at-a-time (a data room
 // is hundreds of files). Bytes move direct to storage, part by part, and a part
@@ -13,15 +13,7 @@ interface UploadResult {
   item: UploadItem
   ok: boolean
   documentId?: string
-  alreadyThere?: boolean
   error?: string
-}
-
-/** The last line of a run that found files already in the room, or null.
- *  Running the same upload again is safe: those files are left as they are. */
-export function alreadyThereLine(count: number): string | null {
-  if (count === 0) return null
-  return count === 1 ? '1 file was already there.' : `${count} files were already there.`
 }
 
 function label(item: UploadItem): string {
@@ -68,7 +60,6 @@ export async function uploadCommand(
           item,
           ok: true,
           documentId: settledItem.value.id,
-          alreadyThere: wasAlreadyThere(settledItem.value),
         })
         output.success(`${label(item)}  →  ${item.folderPath ?? 'Unsorted'}`)
       } else {
@@ -82,7 +73,6 @@ export async function uploadCommand(
 
   const uploaded = results.filter((r) => r.ok).length
   const failed = results.length - uploaded
-  const alreadyThere = results.filter((r) => r.alreadyThere).length
   if (!opts.json) {
     output.info(`\nUploaded ${uploaded}/${results.length}${failed ? `, ${failed} failed` : ''}.`)
   }
@@ -99,22 +89,16 @@ export async function uploadCommand(
     }
   }
 
-  // Last, after the checklist line, so a re-run reads its answer at the end.
-  const line = opts.json ? null : alreadyThereLine(alreadyThere)
-  if (line) output.info(line)
-
   if (opts.json) {
     output.printJson({
       uploaded,
       failed,
-      alreadyThere,
       ...(attachment ? { attachedToItem: attachment } : {}),
       results: results.map((r) => ({
         file: r.item.absPath,
         folder: r.item.folderPath,
         ok: r.ok,
         documentId: r.documentId,
-        alreadyThere: r.alreadyThere,
         error: r.error,
       })),
     })

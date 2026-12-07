@@ -11,11 +11,6 @@ test('joinFolder normalizes slashes and drops empties', () => {
 })
 
 test('collectUploads mirrors a directory tree under --to, skipping OS junk', () => {
-  // The room holds what you see in the folder (#5465). Your computer writes
-  // `.DS_Store` and the `__MACOSX` stubs for itself and never shows them, so
-  // the walk goes past them — and past the whole `__MACOSX` tree, not just its
-  // top entry. Dotfiles you made on purpose still upload: `.git/HEAD` and
-  // `.hidden-note.txt` are both here on purpose.
   const root = mkdtempSync(join(tmpdir(), 'mage-walk-'))
   writeFileSync(join(root, 'a.pdf'), 'a')
   mkdirSync(join(root, 'Corp'))
@@ -47,8 +42,6 @@ test('collectUploads mirrors a directory tree under --to, skipping OS junk', () 
 })
 
 test('a file you name directly is uploaded even if it is OS junk', () => {
-  // Naming a path is how you say you can see it. The skip is a WALK rule, so
-  // `mage upload ./.DS_Store` still works if someone really means it.
   const root = mkdtempSync(join(tmpdir(), 'mage-walk-named-'))
   writeFileSync(join(root, '.DS_Store'), 'junk')
 

@@ -1,14 +1,4 @@
 #!/usr/bin/env node
-/**
- * `mage` — one binary, product-scoped command groups.
- *
- * Mage is two products: the data room (dataroom.magelegal.com) and the
- * diligence platform. Everything this CLI does today is the DATA ROOM product
- * — its commands live in `src/commands/dataroom/` and render under the
- * "Data room:" help group. When diligence commands exist they get their own
- * `src/commands/diligence/` + help group; nothing data-room-specific may leak
- * into the shared seams (client/config/output/prompt).
- */
 import { Command } from 'commander'
 import { ApiError } from './client'
 import { downloadCommand } from './commands/dataroom/download'
@@ -17,18 +7,16 @@ import { loginCommand } from './commands/dataroom/login'
 import { logoutCommand } from './commands/dataroom/logout'
 import { mcpCommand } from './commands/dataroom/mcp'
 import { mkdirCommand } from './commands/dataroom/mkdir'
-import { readinessAttachCommand, readinessCommand } from './commands/dataroom/readiness'
+import { requestsAddCommand, requestsCommand } from './commands/dataroom/requests'
+import { requestsRespondCommand } from './commands/dataroom/respond'
 import { rmCommand } from './commands/dataroom/rm'
 import { roomsCommand } from './commands/dataroom/rooms'
 import { uploadCommand } from './commands/dataroom/upload'
 import { useCommand } from './commands/dataroom/use'
 import { CliError } from './context'
 import * as output from './output'
+import { cliVersion } from './version'
 
-// Replaced at build time by tsup's `define` (see tsup.config.ts).
-declare const __VERSION__: string
-
-/** Run a command body, turning known failures into clean one-line messages. */
 async function run(fn: () => unknown | Promise<unknown>): Promise<void> {
   try {
     await fn()
@@ -38,20 +26,23 @@ async function run(fn: () => unknown | Promise<unknown>): Promise<void> {
   }
 }
 
+function collect(value: string, previous: string[] = []): string[] {
+  return [...previous, value]
+}
+
 function messageFor(err: unknown): string {
   if (err instanceof CliError) return err.message
   if (err instanceof ApiError) {
     if (err.status === 0) return err.detail
     if (err.status === 401) {
-      return `Unauthorized: ${err.detail}. The key may have been revoked. Run \`mage login\` again, or check MAGE_API_KEY.`
+      return `Unauthorized: ${err.detail} Run \`mage login\` again, or check MAGE_API_KEY.`
     }
+    if (err.status === 403 || err.status === 409) return err.detail
     if (err.status === 404) {
-      return `Not found: ${err.detail}. The key may be for a different room, or the item no longer exists.`
+      return `Not found: ${err.detail}. You may not be on this deal, or it no longer exists.`
     }
     if (err.status === 503) {
-      // Key validation rides on an upstream service; a brief outage must never
-      // read as "your key is dead".
-      return 'Mage’s key service is briefly unavailable. Your key is fine, try again in a minute.'
+      return `${err.detail} Your key is fine.`
     }
     return `API error ${err.status}: ${err.detail}`
   }
@@ -63,20 +54,19 @@ const program = new Command()
 program
   .name('mage')
   .description('Upload and organize a Mage data room, for humans and AI agents.')
-  .version(__VERSION__, '-v, --version', 'Print the CLI version')
+  .version(cliVersion(), '-v, --version', 'Print the CLI version')
   .option('--json', 'Machine-readable JSON output', false)
   .option('--api-url <url>', 'Override the Mage API base URL')
   .addHelpText(
     'before',
     `Quickstart:
   mage login                   sign in via your browser
-  mage upload ./diligence      mirror a folder into your room
+  mage upload ./diligence      mirror a folder into the data room
   mage ls                      see what's there
-  mage readiness               see what investors still expect
+  mage requests                see the deal's Request List
 `,
   )
 
-// Set output mode before any command body runs.
 program.hook('preAction', (_program, action) => {
   output.setJsonMode(Boolean(action.optsWithGlobals().json))
 })
@@ -85,10 +75,8 @@ program
   .command('version')
   .helpGroup('General:')
   .description('Print the CLI version')
-  .action(() => output.out(__VERSION__))
+  .action(() => output.out(cliVersion()))
 
-// The implicit `help` command, re-declared only so it joins the General group
-// instead of stranding a third heading.
 program.addHelpCommand(
   new Command('help').argument('[command]').helpGroup('General:').description('Display help for a command'),
 )
@@ -97,13 +85,13 @@ program
   .command('login')
   .helpGroup('Data room:')
   .argument('[key]', 'API key. Skips the browser flow (also read from MAGE_API_KEY)')
-  .option('--room <room>', 'Bind to this room (id or name) without prompting')
+  .option('--room <deal>', 'Use this deal (id or name) without prompting')
   .option('--with-key', 'Paste an API key at a hidden prompt (keeps it out of shell history)')
   .option('--no-browser', 'Print the approval URL instead of opening a browser')
-  .description('Sign in via your browser (or store an API key) and bind this machine to a room')
+  .option('--org <id>', 'Sign in to this firm when you are in more than one')
+  .description('Sign in via your browser (or store an API key) and choose a deal')
   .action((key, _opts, cmd) => {
     const opts = cmd.optsWithGlobals()
-    // commander models `--no-browser` as `browser: false`.
     return run(() => loginCommand(key, { ...opts, noBrowser: opts.browser === false }))
   })
 
@@ -116,14 +104,14 @@ program
 program
   .command('rooms')
   .helpGroup('Data room:')
-  .description("List your organization's data rooms (browser login)")
+  .description('List the deals you can upload into')
   .action((_opts, cmd) => run(() => roomsCommand(cmd.optsWithGlobals())))
 
 program
   .command('use')
   .helpGroup('Data room:')
-  .argument('<room>', 'Room id or name to bind this machine to')
-  .description('Switch which room this machine is bound to (browser login)')
+  .argument('<deal>', 'Deal id or name to upload into')
+  .description('Switch which deal this machine uploads into')
   .action((room, _opts, cmd) => run(() => useCommand(room, cmd.optsWithGlobals())))
 
 program
@@ -131,24 +119,33 @@ program
   .helpGroup('Data room:')
   .argument('<paths...>', 'Files or directories to upload')
   .option('--to <folder>', 'Destination folder in the room (created as needed)')
-  .option('--for-item <itemId>', 'Attach the uploads to this readiness checklist item (see `mage readiness`)')
   .description('Upload files or whole folders, mirroring their structure')
   .action((paths, _opts, cmd) => run(() => uploadCommand(paths, cmd.optsWithGlobals())))
 
-const readiness = program
-  .command('readiness')
+const requests = program
+  .command('requests')
   .helpGroup('Data room:')
-  .description("Show the room's readiness checklist: what's present, partial, and missing")
-  .action((_opts, cmd) => run(() => readinessCommand(cmd.optsWithGlobals())))
+  .description('Show the Request List by section: each request\'s number, title and status')
+  .action((_opts, cmd) => run(() => requestsCommand(cmd.optsWithGlobals())))
 
-readiness
-  .command('attach')
-  .argument('<itemId>', 'Checklist item id (from `mage readiness`)')
-  .argument('<documents...>', 'Documents to attach: by id, name, or folder/name')
-  .description('Attach already-uploaded documents to a checklist item')
-  .action((itemId, documents, _opts, cmd) =>
-    run(() => readinessAttachCommand(itemId, documents, cmd.optsWithGlobals())),
-  )
+requests
+  .command('add')
+  .argument('<title>', 'The request\'s title, e.g. "Board Minutes"')
+  .option('--section <name>', 'File it under this section, as `mage requests` names it')
+  .option('--description <text>', 'What the request asks for, in a sentence')
+  .description('Add a request to the Request List')
+  .action((title, _opts, cmd) => run(() => requestsAddCommand(title, cmd.optsWithGlobals())))
+
+requests
+  .command('respond')
+  .argument('<request>', 'The request\'s number (e.g. 2.3) or id, from `mage requests`')
+  .argument('[files...]', 'Files or folders to upload and link to the request')
+  .option('--doc <document>', 'Link a document already in the data room, by id, name, or folder/name. Repeat for more.', collect)
+  .option('--text <text>', 'A written response')
+  .option('--received', 'The text answers the request: mark it Received')
+  .option('--to <folder>', 'Folder for the uploaded files (created as needed)')
+  .description('Respond to a request with new files, documents already in the data room, text, or any mix')
+  .action((request, files, _opts, cmd) => run(() => requestsRespondCommand(request, files, cmd.optsWithGlobals())))
 
 program
   .command('ls')
@@ -175,7 +172,7 @@ program
 program
   .command('mcp')
   .helpGroup('Data room:')
-  .description('Run an MCP server over stdio so AI agents can operate the room (uses MAGE_API_KEY)')
+  .description('Run an MCP server over stdio so AI agents can operate the room (uses MAGE_API_KEY and MAGE_ROOM_ID)')
   .action((_opts, cmd) => run(() => mcpCommand(cmd.optsWithGlobals())))
 
 program

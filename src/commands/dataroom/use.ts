@@ -1,26 +1,23 @@
-import { bindRoom, chooseRoom, roomSnapshot } from '../../binding'
+import { chooseRoom, roomSnapshot, useRoom } from '../../binding'
 import { MageClient } from '../../client'
 import { resolveSettings } from '../../config'
+import { CliError, SIGN_IN_AGAIN } from '../../context'
 import * as output from '../../output'
-import { getSession } from '../../session'
 
-/**
- * Re-bind this machine to another of the org's rooms without a full re-login.
- * Uses the cached browser session to mint a fresh key for the target room (and
- * retire the one it replaces); if the session is gone, it's a quick browser
- * re-approve — never a hand-minted key.
- */
-export async function useCommand(
-  selector: string,
-  opts: { apiUrl?: string; json?: boolean },
-): Promise<void> {
+/** A client on this machine's API key, or a clear "log in first". */
+export function keyClient(opts: { apiUrl?: string }): { client: MageClient; roomId?: string } {
   const settings = resolveSettings(opts)
-  const session = await getSession(settings)
-  const bearer = new MageClient(settings.baseUrl, { kind: 'bearer', token: session.accessToken })
+  if (!settings.apiKey) {
+    throw new CliError(settings.signedInBeforeMove ? SIGN_IN_AGAIN : 'Not logged in. Run `mage login`.')
+  }
+  return { client: new MageClient(settings.baseUrl, settings.apiKey), roomId: settings.roomId }
+}
 
-  const rooms = await bearer.listRooms()
-  const room = await chooseRoom(rooms, selector)
-  if (room.id === settings.roomId) {
+/** Point this machine's uploads at another of your deals. */
+export async function useCommand(selector: string, opts: { apiUrl?: string; json?: boolean }): Promise<void> {
+  const { client, roomId } = keyClient(opts)
+  const room = await chooseRoom(await client.listRooms(), selector)
+  if (room.id === roomId) {
     if (opts.json) {
       output.printJson({ roomId: room.id, roomName: room.name, changed: false })
       return
@@ -29,12 +26,10 @@ export async function useCommand(
     return
   }
 
-  const minted = await bindRoom(bearer, room, settings.baseUrl)
-  const snapshot = roomSnapshot(await new MageClient(settings.baseUrl, minted.key).listDocuments(room.id))
-
+  useRoom(room)
   if (opts.json) {
-    output.printJson({ roomId: room.id, roomName: room.name, keyName: minted.name, changed: true })
+    output.printJson({ roomId: room.id, roomName: room.name, changed: true })
     return
   }
-  output.success(`Now using "${room.name}". ${snapshot}.`)
+  output.success(`Now using "${room.name}". ${roomSnapshot(await client.listDocuments(room.id))}.`)
 }

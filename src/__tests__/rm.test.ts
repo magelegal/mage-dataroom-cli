@@ -7,8 +7,6 @@ function doc(partial: Partial<DocumentSummary> & { id: string; name: string }): 
     status: 'ready',
     processingPhase: null,
     folderPath: null,
-    litePageCount: null,
-    liteCategory: null,
     indexNumber: null,
     version: 1,
     externalSource: null,

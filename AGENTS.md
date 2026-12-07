@@ -14,8 +14,9 @@ you save it, because the next prod promotion publishes it verbatim.
 - **No internal infrastructure.** No account ids, internal hostnames, staging identifiers,
   secret names, or links to private repos, dashboards, or tickets. The public API host is
   fine — it is the product.
-- **No internal context in prose.** Comments and docs explain the code, never the roadmap,
-  the incidents, or the systems around it.
+- **No internal context in prose.** Docs explain the code, never the roadmap, the
+  incidents, or the systems around it. Comments follow the root rule (four kinds, no
+  suppressions); the reason for a change lives in its commit, which stays in the monorepo.
 - The denylist scan (`.github/dataroom-cli-denylist.txt`) gates PRs and the sync, but it
   can only match a name someone already wrote down. It is a backstop; the rule is the
   mechanism.
@@ -45,5 +46,11 @@ for a convenience.
 - The mirror runs on prod promotion (a monorepo push to `main`). A bumped `version` in
   `package.json` gets a version tag automatically, and the public repo's release workflow
   publishes to npm via trusted publishing (OIDC, tokenless).
+- npm trusts the release workflow through the package's Trusted Publisher setting on
+  npmjs.com, which names the public repo and the workflow file (release.yml) and accepts
+  only a GitHub-hosted runner. Renaming either stops publishing until that setting is
+  changed to match. Trusted publishing cannot create a package, so a new package's first
+  version is published by hand. A tag whose version npm already holds verifies and
+  publishes nothing.
 - Staging merges never release. A CLI version must never precede the prod API it talks to,
   so neither the public repo nor npm can describe a feature prod can't serve.

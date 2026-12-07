@@ -2,10 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Coverage, DocumentSummary } from '../client'
 import { uploadCommand } from '../commands/dataroom/upload'
-
-// ── The whole command against a stubbed API ────────────────────────────────
 
 const ENV_KEYS = ['MAGE_API_KEY', 'MAGE_ROOM_ID', 'MAGE_API_URL', 'XDG_CONFIG_HOME']
 const savedEnv: Record<string, string | undefined> = {}
@@ -15,43 +12,6 @@ let stderr: string[]
 let stdout: string[]
 let stderrSpy: ReturnType<typeof spyOn>
 let stdoutSpy: ReturnType<typeof spyOn>
-
-function landed(name: string): DocumentSummary {
-  return {
-    id: `doc-${name}`,
-    name,
-    status: 'processing',
-    processingPhase: 'uploaded',
-    folderPath: null,
-    litePageCount: null,
-    liteCategory: null,
-    indexNumber: null,
-    version: 1,
-    externalSource: null,
-    createdAt: '2026-01-01T00:00:00Z',
-  }
-}
-
-const coverage: Coverage = {
-  roomId: 'room1',
-  computed: true,
-  missingRequiredCount: 0,
-  computedAt: '2026-01-01T00:00:00Z',
-  items: [
-    {
-      itemId: 'item-1',
-      label: 'Charter',
-      requirementLevel: 'required',
-      status: 'present',
-      matchedDocumentIds: [],
-      completed: true,
-      section: 'Corporate',
-      expectedScope: 'The charter.',
-      founderHint: 'Check your records.',
-      multiDoc: true,
-    },
-  ],
-}
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -69,31 +29,27 @@ beforeEach(() => {
   process.env.MAGE_ROOM_ID = 'room1'
   process.env.MAGE_API_URL = 'https://api.example.com'
   process.env.XDG_CONFIG_HOME = dir
-  // The direct multipart road: each file's upload id is its name, so the
-  // complete call knows which file it assembles.
   globalThis.fetch = (async (url: unknown, init?: { method?: string; body?: unknown }) => {
     const path = String(url)
-    if (path.endsWith('/uploads/initiate') && init?.method === 'POST') {
+    if (path.endsWith('/uploads/multipart/initiate?project_id=room1') && init?.method === 'POST') {
       const { filename } = JSON.parse(String(init.body)) as { filename: string }
       return json({
-        uploadId: filename,
-        s3Key: `rooms/room1/${filename}`,
-        chunkSize: 1024,
-        totalParts: 1,
-        presignedUrls: { '1': `https://storage.example/${filename}` },
-        expiresIn: 3600,
+        upload_id: filename,
+        chunk_size: 1024,
+        total_parts: 1,
+        presigned_urls: { '1': `https://storage.example/${filename}` },
+        transfer_mode: 'multipart',
       })
     }
     if (path.startsWith('https://storage.example/') && init?.method === 'PUT') {
       return new Response(null, { status: 200, headers: { etag: '"e1"' } })
     }
-    const complete = path.match(/\/uploads\/([^/]+)\/complete$/)
+    const complete = path.match(/\/uploads\/multipart\/([^/]+)\/complete\?project_id=room1$/)
     if (complete && init?.method === 'POST') {
       const uploadId = complete[1]
       if (uploadId === undefined) throw new Error(`complete path carries no upload id: ${path}`)
-      return json(landed(uploadId))
+      return json({ document_id: `doc-${uploadId}`, status: 'processing' })
     }
-    if (path.includes('/rooms/room1/coverage')) return json(coverage)
     throw new Error(`unexpected request ${init?.method} ${path}`)
   }) as typeof fetch
   stderr = []
@@ -123,12 +79,26 @@ function lines(): string[] {
   return stderr.join('').split('\n').filter((line) => line.trim() !== '')
 }
 
-test('every file sent is reported as uploaded, and attached to the checklist item', async () => {
-  await uploadCommand([dir], { forItem: 'item-1' })
+test('every file sent lands in the deal data room and is reported as uploaded', async () => {
+  await uploadCommand([dir], {})
 
-  const printed = lines()
-  expect(printed.some((line) => line.includes('Uploaded 2/2'))).toBe(true)
-  expect(printed.some((line) => line.includes('Attached 2 documents to "Charter"'))).toBe(true)
+  expect(lines().some((line) => line.includes('Uploaded 2/2'))).toBe(true)
+})
+
+test('a login from before the move is told to sign in again, not sent to the old server', async () => {
+  delete process.env.MAGE_API_KEY
+  delete process.env.MAGE_ROOM_ID
+  delete process.env.MAGE_API_URL
+  const { saveConfig } = await import('../config')
+  saveConfig({ apiKey: 'mk_live_old', apiKeyId: 'key_old', roomId: 'room_old', baseUrl: 'https://api-dataroom.example.com' })
+
+  await expect(uploadCommand([dir], {})).rejects.toThrow('Run `mage login` to sign in again.')
+})
+
+test('an agent with only a key is told to name the deal, since a key no longer carries one', async () => {
+  delete process.env.MAGE_ROOM_ID
+
+  await expect(uploadCommand([dir], {})).rejects.toThrow('set MAGE_ROOM_ID')
 })
 
 test('--json names each file it uploaded and the document it became', async () => {

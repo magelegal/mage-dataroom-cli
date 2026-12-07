@@ -1,32 +1,14 @@
 import { buildContext, CliError } from '../../context'
 import * as output from '../../output'
 import { collectUploads, joinFolder, type UploadItem } from '../../walk'
-import { attachToItem, report as reportAttachment } from './readiness'
-import { uploadFile } from './transport'
-
-// Upload files in bounded parallel batches — never one-at-a-time (a data room
-// is hundreds of files). Bytes move direct to storage, part by part, and a part
-// storage never answers goes through the API instead — see `transport.ts`.
-const CONCURRENCY = 5
-
-interface UploadResult {
-  item: UploadItem
-  ok: boolean
-  documentId?: string
-  error?: string
-}
+import { uploadAll, type UploadResult } from './transport'
 
 function label(item: UploadItem): string {
   return item.folderPath ? `${item.folderPath}/${item.filename}` : item.filename
 }
 
-export async function uploadCommand(
-  paths: string[],
-  opts: { to?: string; forItem?: string; apiUrl?: string; json?: boolean },
-): Promise<void> {
-  const { client, roomId } = await buildContext(opts)
-  const toFolder = joinFolder(opts.to)
-
+/** Walk the given paths into upload items, refusing a path that can't be read. */
+export function collectAll(paths: string[], toFolder: string | null): UploadItem[] {
   const items: UploadItem[] = []
   for (const p of paths) {
     try {
@@ -36,72 +18,39 @@ export async function uploadCommand(
     }
   }
   if (items.length === 0) throw new CliError('No files found to upload.')
+  return items
+}
 
-  // Fail fast on a bad checklist item id — before any bytes move.
-  if (opts.forItem) {
-    const coverage = await client.getCoverage(roomId)
-    if (coverage.computed && !coverage.items.some((i) => i.itemId === opts.forItem)) {
-      throw new CliError(
-        `No checklist item "${opts.forItem}". Run \`mage readiness\` to see the item ids.`,
-      )
-    }
-  }
+/** Print one settled upload the way `mage upload` does. */
+export function printSettled(result: UploadResult): void {
+  if (result.ok) output.success(`${label(result.item)}  →  ${result.item.folderPath ?? 'Unsorted'}`)
+  else output.failure(`${label(result.item)}  (${result.error})`)
+}
+
+/** The per-file rows `--json` prints. */
+export function resultRows(results: UploadResult[]) {
+  return results.map((r) => ({
+    file: r.item.absPath,
+    folder: r.item.folderPath,
+    ok: r.ok,
+    documentId: r.documentId,
+    error: r.error,
+  }))
+}
+
+export async function uploadCommand(
+  paths: string[],
+  opts: { to?: string; apiUrl?: string; json?: boolean },
+): Promise<void> {
+  const { client, roomId } = await buildContext(opts)
+  const items = collectAll(paths, joinFolder(opts.to))
 
   output.info(`Uploading ${items.length} file${items.length === 1 ? '' : 's'}…`)
-
-  const results: UploadResult[] = []
-  for (let i = 0; i < items.length; i += CONCURRENCY) {
-    const batch = items.slice(i, i + CONCURRENCY)
-    const settled = await Promise.allSettled(batch.map((item) => uploadFile(client, roomId, item)))
-    settled.forEach((settledItem, idx) => {
-      const item = batch[idx]!
-      if (settledItem.status === 'fulfilled') {
-        results.push({
-          item,
-          ok: true,
-          documentId: settledItem.value.id,
-        })
-        output.success(`${label(item)}  →  ${item.folderPath ?? 'Unsorted'}`)
-      } else {
-        const error =
-          settledItem.reason instanceof Error ? settledItem.reason.message : String(settledItem.reason)
-        results.push({ item, ok: false, error })
-        output.failure(`${label(item)}  (${error})`)
-      }
-    })
-  }
+  const results = await uploadAll(client, roomId, items, printSettled)
 
   const uploaded = results.filter((r) => r.ok).length
   const failed = results.length - uploaded
-  if (!opts.json) {
-    output.info(`\nUploaded ${uploaded}/${results.length}${failed ? `, ${failed} failed` : ''}.`)
-  }
-
-  // Link everything that landed to the checklist item, in one write.
-  const uploadedIds = results.filter((r) => r.ok).map((r) => r.documentId!)
-  let attachment: { itemId: string; status: string | null } | undefined
-  if (opts.forItem && uploadedIds.length > 0) {
-    const coverage = await attachToItem(client, roomId, opts.forItem, uploadedIds)
-    if (!opts.json) reportAttachment(coverage, opts.forItem, uploadedIds, opts)
-    attachment = {
-      itemId: opts.forItem,
-      status: coverage.items.find((i) => i.itemId === opts.forItem)?.status ?? null,
-    }
-  }
-
-  if (opts.json) {
-    output.printJson({
-      uploaded,
-      failed,
-      ...(attachment ? { attachedToItem: attachment } : {}),
-      results: results.map((r) => ({
-        file: r.item.absPath,
-        folder: r.item.folderPath,
-        ok: r.ok,
-        documentId: r.documentId,
-        error: r.error,
-      })),
-    })
-  }
+  if (opts.json) output.printJson({ uploaded, failed, results: resultRows(results) })
+  else output.info(`\nUploaded ${uploaded}/${results.length}${failed ? `, ${failed} failed` : ''}.`)
   if (failed) process.exitCode = 1
 }

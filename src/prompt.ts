@@ -1,4 +1,3 @@
-/** Interactive prompts (confirmation + masked secret entry). */
 import readline from 'node:readline'
 import { CliError } from './context'
 
@@ -59,22 +58,20 @@ export async function promptHidden(query: string): Promise<string> {
     throw new CliError('Provide the API key as an argument or via MAGE_API_KEY.')
   }
   return new Promise<string>((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true })
-    // oxlint-disable-next-line mage/no-double-assertion -- Node's readline muting hook `_writeToOutput` is an undocumented internal with no public typing, so the Interface type must be asserted to reach it
-    const mutable = rl as unknown as {
-      _writeToOutput?: (s: string) => void
-      output: NodeJS.WritableStream
-    }
-    let muted = false
-    // The query itself prints; keystrokes after it are swallowed.
-    mutable._writeToOutput = (s: string): void => {
-      if (!muted) mutable.output.write(s)
+    const rl: readline.Interface & { _writeToOutput?: (s: string) => void } = readline.createInterface({
+      input: process.stdin,
+      output: process.stderr,
+      terminal: true,
+    })
+    let queryPrinted = false
+    rl._writeToOutput = (s: string): void => {
+      if (!queryPrinted) process.stderr.write(s)
     }
     rl.question(query, (answer) => {
-      mutable.output.write('\n')
+      process.stderr.write('\n')
       rl.close()
       resolve(answer)
     })
-    muted = true
+    queryPrinted = true
   })
 }

@@ -39,7 +39,6 @@ test('the environment overrides the file for the API key', () => {
   process.env.MAGE_API_KEY = 'env-key'
   const s = resolveSettings()
   expect(s.apiKey).toBe('env-key')
-  // baseUrl still comes from the file (no env / flag set).
   expect(s.baseUrl).toBe('https://file')
 })
 
@@ -77,7 +76,7 @@ test('oauth session + apiKeyId round-trip and resolve from the file', () => {
 })
 
 test('a legacy config file (no oauth fields) still resolves as a key login', () => {
-  saveConfig({}) // create the dir + file
+  saveConfig({})
   writeFileSync(
     configPath(),
     JSON.stringify({ apiKey: 'mk_live_old', roomId: 'r1', roomName: 'Room', baseUrl: 'https://x' }),
@@ -114,4 +113,13 @@ test('clearAuth also drops the oauth session and apiKeyId', () => {
   expect(c.oauth).toBeUndefined()
   expect(c.apiKeyId).toBeUndefined()
   expect(c.baseUrl).toBe('https://x')
+})
+
+test('a corrupt config file reads as empty and the next save repairs it', () => {
+  saveConfig({})
+  writeFileSync(configPath(), '{"apiKey": "k1", "roomId":')
+  expect(loadConfig()).toEqual({})
+  expect(resolveSettings().baseUrl).toBe(DEFAULT_BASE_URL)
+  saveConfig({ apiKey: 'k2' })
+  expect(loadConfig()).toEqual({ apiKey: 'k2' })
 })

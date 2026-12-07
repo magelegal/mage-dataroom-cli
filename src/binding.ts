@@ -1,28 +1,19 @@
-/**
- * Binding the CLI to a room: choose one, mint the CLI's own key for it, retire
- * the key it replaces. Shared by `login` (first bind) and `use` (re-bind).
- *
- * The mint is what makes browser login LONG-LASTING: the WorkOS session is a
- * short-lived handshake, but the key it mints never expires — it works until
- * someone revokes it (Settings → API keys, where it stays visible with
- * last-used stamps).
- */
 import { hostname } from 'node:os'
-import type { LiteRoom, MageClient, MintedApiKey } from './client'
-import { ApiError } from './client'
+import type { MintedApiKey, Room } from './client'
+import { MageClient } from './client'
 import { loadConfig, updateConfig } from './config'
 import { CliError } from './context'
 import * as output from './output'
 import { promptSelect } from './prompt'
 
+export const NO_ROOMS_YET = 'You have no deals yet. Create one in Mage, then run `mage use <deal>`.'
+
 /**
- * Resolve which room to bind: an explicit selector (exact id, else
+ * Resolve which room to use: an explicit selector (exact id, else
  * case-insensitive exact name), the only room, or an interactive pick.
  */
-export async function chooseRoom(rooms: LiteRoom[], selector: string | undefined): Promise<LiteRoom> {
-  if (rooms.length === 0) {
-    throw new CliError('Your organization has no data rooms yet. Create one in the Mage web app, then run `mage use <room>`.')
-  }
+export async function chooseRoom(rooms: Room[], selector: string | undefined): Promise<Room> {
+  if (rooms.length === 0) throw new CliError(NO_ROOMS_YET)
 
   if (selector) {
     const wanted = selector.trim()
@@ -31,84 +22,71 @@ export async function chooseRoom(rooms: LiteRoom[], selector: string | undefined
     const byName = rooms.filter((r) => r.name.toLowerCase() === wanted.toLowerCase())
     if (byName.length === 1) return byName[0]!
     if (byName.length > 1) {
-      throw new CliError(`Several rooms are named "${wanted}". Pick one by id:\n${roomLines(rooms, undefined)}`)
+      throw new CliError(`Several deals are named "${wanted}". Pick one by id:\n${roomLines(rooms, undefined)}`)
     }
-    throw new CliError(`No room matches "${wanted}". Your rooms:\n${roomLines(rooms, undefined)}`)
+    throw new CliError(`No deal matches "${wanted}". Your deals:\n${roomLines(rooms, undefined)}`)
   }
 
   if (rooms.length === 1) return rooms[0]!
 
-  process.stderr.write(`Your organization has ${rooms.length} rooms:\n`)
+  output.printEvenInJsonMode(`You have ${rooms.length} deals:\n`)
   rooms.forEach((r, i) => {
-    process.stderr.write(`  ${i + 1}. ${r.name}  ${output.colors.dim(`(${docCount(r)})`)}\n`)
+    output.printEvenInJsonMode(`  ${i + 1}. ${r.name}  ${output.colors.dim(`(${docCount(r)})`)}\n`)
   })
-  const picked = await promptSelect('Select a room', rooms.length)
+  const picked = await promptSelect('Select a deal', rooms.length)
   return rooms[picked - 1]!
 }
 
 /**
- * Mint the CLI's key for `room`, retire the CLI-minted key it replaces
- * (best-effort — only keys we minted carry an id), and persist the binding.
+ * Make the CLI's own key with the signed-in session, retire the CLI-made key
+ * it replaces (best-effort; only keys the CLI made carry an id), and store it.
  */
-export async function bindRoom(bearer: MageClient, room: LiteRoom, baseUrl: string): Promise<MintedApiKey> {
+export async function mintCliKey(bearer: MageClient, baseUrl: string): Promise<MintedApiKey> {
   const previous = loadConfig()
+  const minted = await bearer.mintApiKey(`CLI — ${hostname()}`)
 
-  let minted: MintedApiKey
-  try {
-    minted = await bearer.mintApiKey(room.id, `CLI — ${hostname()}`)
-  } catch (err) {
-    // The admin gate answers 404 to non-admins (deliberately indistinguishable
-    // from a missing room). For someone who just picked the room off the list,
-    // "you are not an owner/admin" is the overwhelmingly likely meaning.
-    if (err instanceof ApiError && err.status === 404) {
-      throw new CliError(
-        `Browser login needs an owner or admin of "${room.name}". Your account is a member.\n` +
-          `Send your admin this link to mint you a key: ${webAppUrl(baseUrl)}/settings/api-keys\n` +
-          'Then run `mage login <key>`.',
-      )
-    }
-    throw err
-  }
-
-  if (previous.apiKey && previous.apiKeyId && previous.roomId) {
+  if (previous.apiKey && previous.apiKeyId && previous.baseUrl === baseUrl) {
     try {
-      await bearer.revokeApiKey(previous.roomId, previous.apiKeyId)
-    } catch {
-      // Best-effort hygiene; a key we can no longer revoke (role changed, room
-      // gone) is still visible in that room's Settings → API keys.
-    }
+      await bearer.revokeApiKey(previous.apiKeyId)
+    } catch {}
   }
 
   updateConfig((cfg) => {
     cfg.apiKey = minted.key
     cfg.apiKeyId = minted.id
-    cfg.roomId = room.id
-    cfg.roomName = room.name
     cfg.baseUrl = baseUrl
+    delete cfg.roomId
+    delete cfg.roomName
   })
   return minted
 }
 
-export function docCount(room: LiteRoom): string {
+/** Store the room this machine's uploads land in. */
+export function useRoom(room: Room): void {
+  updateConfig((cfg) => {
+    cfg.roomId = room.id
+    cfg.roomName = room.name
+  })
+}
+
+export function docCount(room: Room): string {
   return `${room.documentCount} document${room.documentCount === 1 ? '' : 's'}`
 }
 
 /**
- * The web app that fronts this API host: the lite deployments pair
- * `api-dataroom.X` with `dataroom.X` (prod, staging, and previews alike).
- * Anything unrecognizable falls back to production.
+ * The web app that fronts this API host: `api.X` pairs with `X` and
+ * `api-<env>.X` with `<env>.X`. Anything unrecognizable falls back to production.
  */
 export function webAppUrl(baseUrl: string): string {
   try {
     const host = new URL(baseUrl).host
-    if (host.startsWith('api-dataroom.')) return `https://${host.replace(/^api-/, '')}`
-  } catch {
-    // Fall through to the production default.
-  }
-  return 'https://dataroom.magelegal.com'
+    if (host.startsWith('api.')) return `https://${host.slice('api.'.length)}`
+    if (host.startsWith('api-')) return `https://${host.slice('api-'.length)}`
+  } catch {}
+  return 'https://magelegal.com'
 }
 
-/** "24 documents in 6 folders" / "empty and ready" — the post-bind proof-of-life. */
+/** "24 documents in 6 folders" / "empty and ready": the post-bind proof-of-life. */
 export function roomSnapshot(docs: Array<{ folderPath: string | null }>): string {
   if (docs.length === 0) return 'empty and ready'
   const folders = new Set(docs.map((d) => d.folderPath ?? 'Unsorted'))
@@ -117,12 +95,11 @@ export function roomSnapshot(docs: Array<{ folderPath: string | null }>): string
 }
 
 /** One line per room, for lists inside error messages and `mage rooms`. */
-export function roomLines(rooms: LiteRoom[], boundRoomId: string | undefined): string {
+export function roomLines(rooms: Room[], boundRoomId: string | undefined): string {
   return rooms
     .map((r) => {
       const marker = r.id === boundRoomId ? '*' : ' '
-      const nda = r.teamNdaRequired && !r.teamNdaAccepted ? '  (team NDA pending)' : ''
-      return ` ${marker} ${r.name}  ${output.colors.dim(`${docCount(r)} • id ${r.id}`)}${nda}`
+      return ` ${marker} ${r.name}  ${output.colors.dim(`${docCount(r)} • id ${r.id}`)}`
     })
     .join('\n')
 }

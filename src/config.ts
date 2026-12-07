@@ -1,45 +1,33 @@
-/**
- * Local credential + settings store.
- *
- * The CLI persists its credentials at `~/.config/mage/config.json`
- * (XDG-respecting), written `0600` so only its owner can read it. Two kinds of
- * credential live there:
- *
- *  - `apiKey` — the long-lived, room-scoped key every data command uses. A
- *    browser `mage login` mints one automatically (and records its `apiKeyId`
- *    so a later login can revoke the key it replaces); `mage login <key>`
- *    stores a hand-minted one.
- *  - `oauth` — a cached WorkOS session used ONLY by the control-plane commands
- *    (`login` / `rooms` / `use`) to act as the signed-in user. Its refresh
- *    token is SINGLE-USE: WorkOS rotates it on every refresh, so writes must be
- *    atomic (tmp + rename) — a torn config would strand the only valid token.
- *
- * Every value can also come from the environment, which wins over the file —
- * that is the headless path: an AI agent or CI job sets `MAGE_API_KEY` and
- * never runs `mage login`.
- */
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
-/** The lite data-room API. Override with `MAGE_API_URL` or `--api-url`. */
-export const DEFAULT_BASE_URL = 'https://api-dataroom.magelegal.com'
+/** The Mage API. Override with `MAGE_API_URL` or `--api-url`. */
+export const DEFAULT_BASE_URL = 'https://api.magelegal.com'
+
+/** Hosts of the standalone data room API this CLI used to talk to. A config
+    written against one holds credentials that no longer sign in. */
+export const RETIRED_HOST_PREFIX = 'api-dataroom.'
+
+export function isRetiredHost(url: string | undefined): boolean {
+  if (!url) return false
+  try {
+    return new URL(url).host.startsWith(RETIRED_HOST_PREFIX)
+  } catch {
+    return false
+  }
+}
 
 /** A cached WorkOS session (control-plane only — data commands never read it). */
 export interface StoredOAuth {
-  /** Short-lived (~5 min) RS256 access JWT. */
   accessToken: string
-  /** Single-use: rotated by WorkOS on every refresh. Persist replacements immediately. */
   refreshToken: string
-  /** The deployment's public WorkOS client id — needed for every refresh. */
   clientId: string
-  /** Display only. */
   email?: string
 }
 
 export interface MageConfig {
   apiKey?: string
-  /** Set only for CLI-minted keys, so a re-login can revoke the key it replaces. */
   apiKeyId?: string
   roomId?: string
   roomName?: string
@@ -54,6 +42,7 @@ export interface ResolvedSettings {
   roomName?: string
   baseUrl: string
   oauth?: StoredOAuth
+  signedInBeforeMove: boolean
 }
 
 /** The folder holding the CLI's own config (and so its credentials). */
@@ -72,21 +61,20 @@ export function loadConfig(): MageConfig {
   try {
     return JSON.parse(readFileSync(path, 'utf8')) as MageConfig
   } catch {
-    // A corrupt config should never wedge the CLI — treat it as empty.
     return {}
   }
 }
 
+function replaceOwnerOnlyFileAtomically(path: string, text: string): void {
+  const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`)
+  writeFileSync(tmp, text, { mode: 0o600 })
+  chmodSync(tmp, 0o600)
+  renameSync(tmp, path)
+}
+
 function writeConfig(cfg: MageConfig): void {
   mkdirSync(configDir(), { recursive: true, mode: 0o700 })
-  // Atomic replace: a crash mid-write or a concurrent reader must never see a
-  // torn file — with a rotated (single-use) refresh token inside, a torn write
-  // would destroy the only valid credential.
-  const tmp = join(configDir(), `.config.json.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`)
-  writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 })
-  // writeFile's mode passes through the umask; re-assert 0600 explicitly.
-  chmodSync(tmp, 0o600)
-  renameSync(tmp, configPath())
+  replaceOwnerOnlyFileAtomically(configPath(), JSON.stringify(cfg, null, 2) + '\n')
 }
 
 export function saveConfig(patch: Partial<MageConfig>): MageConfig {
@@ -130,9 +118,12 @@ function stripTrailingSlash(url: string): string {
  * `apiKeyId` is withheld — it describes the file's key, not the env's.
  */
 export function resolveSettings(opts: { apiUrl?: string } = {}): ResolvedSettings {
-  const file = loadConfig()
+  const loaded = loadConfig()
+  const signedInBeforeMove = isRetiredHost(loaded.baseUrl)
+  const file: MageConfig = signedInBeforeMove ? {} : loaded
   const envKey = process.env.MAGE_API_KEY?.trim()
   return {
+    signedInBeforeMove,
     apiKey: envKey || file.apiKey,
     apiKeyId: envKey ? undefined : file.apiKeyId,
     roomId: process.env.MAGE_ROOM_ID?.trim() || file.roomId,

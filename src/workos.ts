@@ -1,15 +1,3 @@
-/**
- * WorkOS device-authorization flow (OAuth 2.0 Device Authorization Grant).
- *
- * Browser-based `mage login` runs against WorkOS AuthKit as a PUBLIC client:
- * no client secret, no redirect URI — just the deployment's public client id.
- * The CLI asks WorkOS for a device code, shows the user a short code + URL,
- * and polls the token endpoint until the user approves in the browser.
- *
- * Refresh tokens are SINGLE-USE: every refresh returns a replacement and kills
- * the one just spent. Callers must persist the new pair immediately (see
- * `session.ts`, which owns that lifecycle).
- */
 import { CliError } from './context'
 
 const WORKOS_BASE = 'https://api.workos.com'
@@ -19,9 +7,7 @@ export interface DeviceAuthorization {
   user_code: string
   verification_uri: string
   verification_uri_complete: string
-  /** Seconds until the device code dies. */
   expires_in: number
-  /** Seconds to wait between polls. */
   interval: number
 }
 
@@ -36,16 +22,45 @@ export class OAuthError extends Error {
   constructor(
     readonly code: string,
     detail?: string,
+    readonly body: Record<string, unknown> = {},
   ) {
     super(detail || code)
     this.name = 'OAuthError'
   }
 }
 
+export interface Firm {
+  id: string
+  name: string
+}
+
+export class FirmChoiceRequired extends Error {
+  constructor(
+    readonly pendingToken: string,
+    readonly firms: Firm[],
+  ) {
+    super('organization_selection_required')
+    this.name = 'FirmChoiceRequired'
+  }
+}
+
+function firmChoiceFrom(err: OAuthError): FirmChoiceRequired {
+  const token = err.body.pending_authentication_token
+  const orgs = Array.isArray(err.body.organizations) ? err.body.organizations : []
+  const firms = orgs.flatMap((o: unknown): Firm[] => {
+    if (typeof o !== 'object' || o === null) return []
+    const { id, name } = o as { id?: unknown; name?: unknown }
+    return typeof id === 'string' ? [{ id, name: typeof name === 'string' ? name : id }] : []
+  })
+  if (typeof token !== 'string' || firms.length === 0) {
+    throw new CliError('Sign-in failed (organization_selection_required without a firm list).')
+  }
+  return new FirmChoiceRequired(token, firms)
+}
+
 interface Hooks {
   sleep?: (ms: number) => Promise<void>
   now?: () => number
-  /** Called before each token poll — lets the caller show a heartbeat. */
   onPoll?: () => void
 }
 
@@ -60,15 +75,14 @@ async function postForm<T>(path: string, form: Record<string, string>): Promise<
       body: new URLSearchParams(form).toString(),
     })
   } catch (err) {
-    // Name the host: "the sign-in service is unreachable" is a different fix
-    // than "the Mage API is down".
     throw new CliError(`Could not reach the sign-in service at ${WORKOS_BASE} (${(err as Error).message})`)
   }
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
   if (!res.ok) {
-    const code = typeof data.error === 'string' ? data.error : `http_${res.status}`
-    const detail = typeof data.error_description === 'string' ? data.error_description : undefined
-    throw new OAuthError(code, detail)
+    const code =
+      typeof data.error === 'string' ? data.error : typeof data.code === 'string' ? data.code : `http_${res.status}`
+    const description = data.error_description ?? data.message
+    throw new OAuthError(code, typeof description === 'string' ? description : undefined, data)
   }
   return data as T
 }
@@ -108,6 +122,7 @@ export async function pollForTokens(
     } catch (err) {
       if (!(err instanceof OAuthError)) throw err
       if (err.code === 'authorization_pending') continue
+      if (err.code === 'organization_selection_required') throw firmChoiceFrom(err)
       if (err.code === 'slow_down') {
         intervalMs += 5000
         continue

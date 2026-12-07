@@ -1,100 +1,47 @@
-/**
- * Thin HTTP client over the Mage lite data-room API.
- *
- * All real logic lives server-side; this is a typed wrapper over the endpoints
- * the CLI reaches. Authentication is one of two headers:
- *
- *  - `X-API-Key` — the long-lived room-scoped key every data command uses.
- *  - `Authorization: Bearer <jwt>` — a short-lived WorkOS access token, used
- *    only by the control-plane commands (`login` / `rooms` / `use`) to act as
- *    the signed-in user: list the org's rooms and mint/revoke the CLI's key.
- */
+import { cliVersion } from './version'
+import type { TokenGrant } from './workos'
 
-/** A document row as the room's list/upload endpoints return it (camelCase wire). */
+/** A document in the room, as the CLI shows it. */
 export interface DocumentSummary {
   id: string
   name: string
-  /** The file name the server serves this document under: a renamed
-   *  document keeps its upload's extension and has no path separators.
-   *  Absent from servers that predate the field. */
   fileName?: string
   status: string
   processingPhase: string | null
   folderPath: string | null
-  litePageCount: number | null
-  liteCategory: string | null
   indexNumber: string | null
   version: number
   externalSource: string | null
   createdAt: string
-  /** Set only on an upload's answer: `existing` when the room already held
-   *  this file (same folder, same name, same bytes) and no new row was made. */
-  placement?: 'created' | 'existing' | null
 }
 
-/** What a key resolves to — returned by the room-less `/cli/context` probe. */
-export interface RoomContext {
-  roomId: string
-  roomName: string
+/** What a key acts as: returned by the `/cli/context` probe. */
+export interface KeyContext {
   keyName: string
+  email: string | null
+  access: string[]
 }
 
-export interface FolderSet {
-  folders: string[]
+/** The result of making or removing a folder. */
+export interface FolderResult {
+  success: boolean
+  path: string
+  message: string
 }
 
-/** One readiness checklist item, as the coverage endpoint returns it. */
-export interface CoverageItem {
-  itemId: string
-  label: string
-  requirementLevel: string
-  /** present | partial | missing | not_applicable */
-  status: string
-  /** The documents currently attached to the item. */
-  matchedDocumentIds: string[]
-  completed: boolean
-  section: string
-  expectedScope: string
-  founderHint: string
-  multiDoc: boolean
-}
-
-/** The room's readiness checklist (gap analysis) with per-item statuses. */
-export interface Coverage {
-  roomId: string
-  /** False until the first analysis has run (right after documents arrive). */
-  computed: boolean
-  missingRequiredCount: number
-  computedAt: string | null
-  items: CoverageItem[]
-}
-
-/** A data room as the org-scoped rooms list returns it. */
-export interface LiteRoom {
+/** A deal, whose data room the CLI uploads into. */
+export interface Room {
   id: string
   name: string
-  companyName: string | null
-  fundingStage: string | null
   documentCount: number
-  status: string
-  createdAt: string
-  teamNdaRequired: boolean
-  teamNdaAccepted: boolean
 }
 
-/** The signed-in user, from `/me` (which also provisions their org on first call). */
-export interface LiteMe {
-  userId: string
-  email: string | null
-  orgId: string | null
-}
-
-/** The mint response — the ONLY time the raw `key` is ever returned. */
 export interface DocumentUrl {
   url: string
-  isPdfDerivative: boolean
+  filename: string
 }
 
+/** The create response: the ONLY time the raw `key` is ever returned. */
 export interface MintedApiKey {
   id: string
   name: string
@@ -105,15 +52,12 @@ export interface MintedApiKey {
 
 /** Presigned plan for one document's direct-to-S3 multipart upload. The client
     slices the file into `totalParts` chunks of `chunkSize` bytes and PUTs each
-    to its URL in `presignedUrls` (keyed by 1-based part number — JSON object
-    keys, so strings on the wire). */
+    to its URL in `presignedUrls` (keyed by 1-based part number). */
 export interface DocUploadPlan {
   uploadId: string
-  s3Key: string
   chunkSize: number
   totalParts: number
   presignedUrls: Record<string, string>
-  expiresIn: number
 }
 
 /** One uploaded part's identity, echoed back to assemble the object. */
@@ -122,27 +66,163 @@ export interface DocUploadPart {
   etag: string
 }
 
+/** How an item on the Request List stands, in the words the product uses. */
+export type RequestStatusLabel = 'Requested' | 'In progress' | 'Received' | 'Not applicable'
+
+/** One item on the deal's Request List, as the CLI shows it. */
+export interface RequestItem {
+  id: string
+  number: string | null
+  title: string
+  section: string
+  category: string | null
+  status: RequestStatusLabel
+  response: string | null
+  resolution: 'will_not_produce' | 'to_be_provided_at_closing' | null
+  documentIds: string[]
+}
+
+/** A new Request List item: its title, and optionally its section and what it asks for. */
+export interface NewRequestItem {
+  title: string
+  description?: string
+  category?: string | null
+}
+
+interface WireRequest {
+  id: string
+  title?: string | null
+  description: string
+  category?: string | null
+  number?: { group: number; row: number } | null
+  status: string
+  responseText?: string | null
+  resolution?: string | null
+  fulfilledByDocumentIds?: string[] | null
+}
+
+interface WireDocument {
+  id: string
+  name: string
+  file_name?: string | null
+  status: string
+  processing_phase?: string | null
+  folder_path?: string | null
+  vault_index_number?: string | null
+  version?: number | null
+  external_source?: string | null
+  created_at: string
+}
+
+interface WireProject {
+  id: string
+  name: string
+  documentCount?: number | null
+}
+
+interface WireUploadPlan {
+  upload_id: string
+  chunk_size: number
+  total_parts: number
+  presigned_urls: Record<string, string>
+  transfer_mode?: string
+}
+
+export const ARCHIVE_TOO_LARGE =
+  'This ZIP file is too large to upload from the CLI. Unzip it and upload the folder, or upload it in Mage.'
+
+const DOCUMENT_PAGE = 500
+const PROJECT_PAGE = 100
+const REQUEST_PAGE = 500
+
+const STATUS_LABELS: Record<string, RequestStatusLabel> = {
+  requested: 'Requested',
+  outstanding: 'Requested',
+  partial: 'In progress',
+  under_review: 'Received',
+  received: 'Received',
+  not_applicable: 'Not applicable',
+}
+
+const SECTION_NAMES: Record<string, string> = {
+  'corporate-docs': 'Corporate Documents',
+  'equity-securities': 'Equity & Securities',
+  'founders-employees': 'Founders & Key Employees',
+  employment: 'Employment',
+  'intellectual-property': 'Intellectual Property',
+  'financial-info': 'Financial Information',
+  'commercial-agreements': 'Commercial Agreements',
+  'legal-compliance': 'Legal & Compliance',
+  'real-estate-leases': 'Real Estate & Leases',
+  'debt-liabilities': 'Debt & Liabilities',
+  'business-materials': 'Business Materials',
+  uncategorized: 'Other',
+}
+
+const SECTION_ALIASES: Record<string, string> = {
+  corporate: 'corporate-docs',
+  'commercial-contracts': 'commercial-agreements',
+  ip: 'intellectual-property',
+  'real-estate': 'real-estate-leases',
+  financial: 'financial-info',
+  regulatory: 'legal-compliance',
+  litigation: 'legal-compliance',
+  miscellaneous: 'uncategorized',
+}
+
+function sectionName(category: string | null | undefined): string {
+  if (!category) return 'Other'
+  const key = SECTION_ALIASES[category] ?? category
+  return (
+    SECTION_NAMES[key] ??
+    key
+      .split('-')
+      .map((part) => part.slice(0, 1).toUpperCase() + part.slice(1))
+      .join(' ')
+  )
+}
+
+function toRequestItem(r: WireRequest): RequestItem {
+  return {
+    id: r.id,
+    number: r.number ? `${r.number.group}.${r.number.row}` : null,
+    title: r.title || r.description,
+    section: sectionName(r.category),
+    category: r.category ?? null,
+    status: STATUS_LABELS[r.status] ?? 'Requested',
+    response: r.responseText ?? null,
+    resolution:
+      r.resolution === 'will_not_produce' || r.resolution === 'to_be_provided_at_closing' ? r.resolution : null,
+    documentIds: r.fulfilledByDocumentIds ?? [],
+  }
+}
+
+function toDocument(d: WireDocument): DocumentSummary {
+  return {
+    id: d.id,
+    name: d.name,
+    fileName: d.file_name ?? undefined,
+    status: d.status,
+    processingPhase: d.processing_phase ?? null,
+    folderPath: d.folder_path || null,
+    indexNumber: d.vault_index_number ?? null,
+    version: d.version ?? 1,
+    externalSource: d.external_source ?? null,
+    createdAt: d.created_at,
+  }
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
     readonly detail: string,
-    /** For a request that got no response (status 0): the short network
-        reason alone, e.g. `ECONNREFUSED`, for callers that word their own
-        sentence around it. */
-    readonly reason?: string,
+    readonly networkReason?: string,
   ) {
     super(detail)
     this.name = 'ApiError'
   }
 }
 
-// Error codes that mean the connection was never established — DNS, refused,
-// unreachable, or a connect-phase timeout. Only these justify "could not
-// reach"; anything after the connect (a reset, a broken pipe, a TLS failure
-// mid-stream) means the service answered the dial and something interrupted
-// the request in flight — usually a proxy, VPN, or unstable network, not an
-// outage. Reporting those as "could not reach" sends the user to a status
-// page when the actionable fix is their network path or a retry.
 const NEVER_CONNECTED_CODES = new Set([
   'ENOTFOUND',
   'EAI_AGAIN',
@@ -153,8 +233,6 @@ const NEVER_CONNECTED_CODES = new Set([
   'UND_ERR_CONNECT_TIMEOUT',
 ])
 
-/** Deepest cause with a message — undici wraps the real failure in layers of
-    generic "fetch failed" TypeErrors. */
 function rootCause(err: Error): { code?: string; message: string } {
   let code: string | undefined
   let message = err.message
@@ -168,8 +246,6 @@ function rootCause(err: Error): { code?: string; message: string } {
   return { code, message }
 }
 
-/** One terse line for the parenthetical — TLS and socket errors carry
-    multi-line library internals no user should have to read. */
 function describeCause(code: string | undefined, message: string): string {
   const firstLine = (message.split('\n')[0] ?? '').trim()
   if (code && (firstLine.length > 80 || firstLine.length === 0)) return code
@@ -194,18 +270,17 @@ export function toFetchApiError(baseUrl: string, err: Error): ApiError {
   )
 }
 
-const API_PREFIX = '/api/v1/lite'
+const API_PREFIX = '/api/v1'
 
-// Baked in at build time (tsup `define`); absent when the source runs directly.
-declare const __VERSION__: string
-
-/** `@magelegal/cli/<version>`: every call to the API names the CLI build that
-    made it. Read per call, so a run from source reads as a dev build. */
-function userAgent(): string {
-  return `@magelegal/cli/${typeof __VERSION__ === 'undefined' ? '0.0.0-dev' : __VERSION__}`
+export function unquotedEtag(res: Response): string | undefined {
+  return res.headers.get('etag')?.replace(/"/g, '')
 }
 
-/** How this client authenticates: a room key (data plane) or a user JWT (control plane). */
+function userAgent(): string {
+  return `@magelegal/cli/${cliVersion()}`
+}
+
+/** How this client authenticates: an API key (data commands) or a user JWT (making a key). */
 export type ClientAuth = { kind: 'apiKey'; key: string } | { kind: 'bearer'; token: string }
 
 interface RequestInit_ {
@@ -221,12 +296,9 @@ export class MageClient {
     private readonly baseUrl: string,
     auth: ClientAuth | string,
   ) {
-    // A bare string is an API key — keeps the common call sites terse.
     this.auth = typeof auth === 'string' ? { kind: 'apiKey', key: auth } : auth
   }
 
-  /** The headers every call to the API carries: this client's credential and
-      the CLI build that made the call. */
   private baseHeaders(): Record<string, string> {
     return {
       ...(this.auth.kind === 'apiKey'
@@ -256,64 +328,59 @@ export class MageClient {
     return (await res.json()) as T
   }
 
-  /** Resolve the calling key to its room — backs `mage login`. */
-  getContext(): Promise<RoomContext> {
-    return this.request<RoomContext>('GET', '/cli/context')
+  getContext(): Promise<KeyContext> {
+    return this.request<KeyContext>('GET', '/cli/context')
   }
 
-  listDocuments(roomId: string): Promise<DocumentSummary[]> {
-    return this.request<DocumentSummary[]>('GET', `/rooms/${roomId}/documents`)
+  async listDocuments(roomId: string): Promise<DocumentSummary[]> {
+    const docs: DocumentSummary[] = []
+    for (let skip = 0; ; skip += DOCUMENT_PAGE) {
+      const page = await this.request<{ documents: WireDocument[]; has_more?: boolean }>(
+        'GET',
+        `/projects/${roomId}/documents?document_type=vault&exclude_shortcuts=true&skip=${skip}&limit=${DOCUMENT_PAGE}`,
+      )
+      docs.push(...page.documents.map(toDocument))
+      if (!page.has_more || page.documents.length === 0) return docs
+    }
   }
 
-  /** Mint a short-lived presigned URL for a document's file bytes.
-
-      Requires a key minted with the `room:download` permission — keys created
-      before permissions existed (or minted without Download) get a 403 with
-      `missing_permission` in the detail. Every mint lands on the room's
-      access-audit trail server-side. */
-  getDocumentUrl(roomId: string, documentId: string): Promise<DocumentUrl> {
-    return this.request<DocumentUrl>(
-      'GET',
-      `/rooms/${roomId}/documents/${documentId}/url?download=true&intent=open`,
-    )
+  getDocumentUrl(documentId: string): Promise<DocumentUrl> {
+    return this.request<DocumentUrl>('GET', `/documents/${documentId}/download-url?intent=download`)
   }
 
-  // ── Direct-to-S3 multipart upload (the bytes never transit the API) ──────
-
-  /** Begin a direct-to-S3 multipart upload of one document into a room's
-      folder (`folderPath`; null or omitted is the room's top level). Returns
-      the full presigned plan. */
-  initiateDocumentUpload(
+  async initiateDocumentUpload(
     roomId: string,
     file: { filename: string; fileSize: number; contentType?: string; folderPath?: string | null },
   ): Promise<DocUploadPlan> {
-    return this.request<DocUploadPlan>('POST', '/uploads/initiate', {
+    const plan = await this.request<WireUploadPlan>('POST', `/uploads/multipart/initiate?project_id=${roomId}`, {
       json: {
-        target: { kind: 'room_document', roomId, folderPath: file.folderPath ?? null },
         filename: file.filename,
         fileSize: file.fileSize,
         contentType: file.contentType || 'application/octet-stream',
+        folderPath: file.folderPath ?? null,
+        documentType: 'vault',
       },
     })
+    if (plan.transfer_mode === 'incremental') throw new ApiError(400, ARCHIVE_TOO_LARGE)
+    return {
+      uploadId: plan.upload_id,
+      chunkSize: plan.chunk_size,
+      totalParts: plan.total_parts,
+      presignedUrls: plan.presigned_urls,
+    }
   }
 
-  /** Re-presign one part whose URL expired (or was missing) mid-upload. */
-  signDocumentUploadPart(
-    uploadId: string,
-    partNumber: number,
-  ): Promise<{ presignedUrl: string; expiresIn: number }> {
-    return this.request<{ presignedUrl: string; expiresIn: number }>(
+  async signDocumentUploadPart(roomId: string, uploadId: string, partNumber: number): Promise<{ presignedUrl: string }> {
+    const signed = await this.request<{ presigned_url: string }>(
       'POST',
-      `/uploads/${uploadId}/sign-part`,
+      `/uploads/multipart/${uploadId}/sign-part?project_id=${roomId}`,
       { json: { partNumber } },
     )
+    return { presignedUrl: signed.presigned_url }
   }
 
-  /** Send one part through the API instead of straight to storage: the
-      second road for a part whose storage PUT got no response. The API writes
-      it to the same upload and answers with the part's ETag, returned here
-      unquoted, as the direct path returns it. */
   async relayDocumentUploadPart(
+    roomId: string,
     uploadId: string,
     partNumber: number,
     body: Uint8Array,
@@ -321,7 +388,7 @@ export class MageClient {
     let res: Response
     try {
       res = await fetch(
-        `${this.baseUrl}${API_PREFIX}/uploads/${uploadId}/part/${partNumber}`,
+        `${this.baseUrl}${API_PREFIX}/uploads/multipart/${uploadId}/part/${partNumber}?project_id=${roomId}`,
         {
           method: 'PUT',
           headers: { ...this.baseHeaders(), 'Content-Type': 'application/octet-stream' },
@@ -332,86 +399,113 @@ export class MageClient {
       throw toFetchApiError(this.baseUrl, err as Error)
     }
     if (!res.ok) throw await toApiError(res)
-    const etag = res.headers.get('etag')?.replace(/"/g, '')
+    const etag = unquotedEtag(res)
     if (!etag) throw new ApiError(res.status, 'The API returned no ETag for the relayed part')
     return etag
   }
 
-  /** Assemble the uploaded parts and create the room document, in the
-      folder named at initiate. The server hashes the stored file itself, so
-      content dedup needs nothing from the client. */
-  completeDocumentUpload(uploadId: string, parts: DocUploadPart[]): Promise<DocumentSummary> {
-    return this.request<DocumentSummary>('POST', `/uploads/${uploadId}/complete`, {
-      json: { parts },
+  async completeDocumentUpload(roomId: string, uploadId: string, parts: DocUploadPart[]): Promise<{ id: string }> {
+    const done = await this.request<{ document_id: string }>(
+      'POST',
+      `/uploads/multipart/${uploadId}/complete?project_id=${roomId}`,
+      { json: { parts } },
+    )
+    return { id: done.document_id }
+  }
+
+  createFolder(roomId: string, folderPath: string): Promise<FolderResult> {
+    return this.request<FolderResult>('POST', `/projects/${roomId}/folders`, { json: { path: folderPath } })
+  }
+
+  deleteFolder(roomId: string, folderPath: string): Promise<FolderResult> {
+    return this.request<FolderResult>('DELETE', `/projects/${roomId}/folders?path=${encodeURIComponent(folderPath)}`)
+  }
+
+  async deleteDocument(documentId: string): Promise<void> {
+    await this.request<unknown>('DELETE', `/documents/${documentId}`)
+  }
+
+  async listRequests(roomId: string): Promise<RequestItem[]> {
+    const items: RequestItem[] = []
+    for (let skip = 0; ; skip += REQUEST_PAGE) {
+      const page = await this.request<{ requests: WireRequest[]; total: number }>(
+        'GET',
+        `/projects/${roomId}/document-requests?sort_by=created_at&sort_order=asc&skip=${skip}&limit=${REQUEST_PAGE}`,
+      )
+      items.push(...page.requests.map(toRequestItem))
+      if (page.requests.length < REQUEST_PAGE || items.length >= page.total) return items
+    }
+  }
+
+  async attachToRequest(roomId: string, requestId: string, documentIds: string[]): Promise<RequestItem> {
+    const item = await this.request<WireRequest>(
+      'POST',
+      `/projects/${roomId}/document-requests/${requestId}/fulfill`,
+      { json: { addDocumentIds: documentIds, partial: false } },
+    )
+    return toRequestItem(item)
+  }
+
+  async createRequest(roomId: string, item: NewRequestItem): Promise<RequestItem> {
+    const created = await this.request<WireRequest>('POST', `/projects/${roomId}/document-requests`, {
+      json: {
+        title: item.title,
+        description: item.description || item.title,
+        category: item.category ?? null,
+        practiceGroup: 'corporate',
+        requestedByName: '',
+        requestDirection: 'internal',
+        requestedFrom: '',
+      },
+    })
+    return toRequestItem(created)
+  }
+
+  async respondToRequest(
+    roomId: string,
+    item: RequestItem,
+    response: { text: string; markReceived: boolean },
+  ): Promise<RequestItem> {
+    const promote = response.markReceived && item.status !== 'Received'
+    const answered = await this.request<WireRequest>(
+      'PUT',
+      `/projects/${roomId}/document-requests/${item.id}/status`,
+      {
+        json: {
+          responseText: response.text,
+          ...(promote ? { status: 'received' } : {}),
+          expected: { responseText: item.response },
+        },
+      },
+    )
+    return toRequestItem(answered)
+  }
+
+  async listRooms(): Promise<Room[]> {
+    const rooms: Room[] = []
+    for (let skip = 0; ; skip += PROJECT_PAGE) {
+      const page = await this.request<{ projects: WireProject[]; total: number }>(
+        'GET',
+        `/projects?skip=${skip}&limit=${PROJECT_PAGE}`,
+      )
+      rooms.push(...page.projects.map((p) => ({ id: p.id, name: p.name, documentCount: p.documentCount ?? 0 })))
+      if (page.projects.length < PROJECT_PAGE || rooms.length >= page.total) return rooms
+    }
+  }
+
+  mintApiKey(name: string): Promise<MintedApiKey> {
+    return this.request<MintedApiKey>('POST', '/api-keys', {
+      json: { name, access: ['download', 'organize'] },
     })
   }
 
-  createFolder(roomId: string, folderPath: string): Promise<FolderSet> {
-    return this.request<FolderSet>('POST', `/rooms/${roomId}/folders`, { json: { folderPath } })
-  }
-
-  deleteFolder(roomId: string, folderPath: string): Promise<FolderSet> {
-    return this.request<FolderSet>('POST', `/rooms/${roomId}/folders/delete`, { json: { folderPath } })
-  }
-
-  deleteDocument(roomId: string, documentId: string): Promise<void> {
-    return this.request<void>('DELETE', `/rooms/${roomId}/documents/${documentId}`, {
-      expectEmpty: true,
-    })
-  }
-
-  /** The room's readiness checklist — what's present, partial, and missing. */
-  getCoverage(roomId: string): Promise<Coverage> {
-    return this.request<Coverage>('GET', `/rooms/${roomId}/coverage`)
-  }
-
-  /**
-   * Set the FULL set of documents attached to one checklist item (the server
-   * diffs it against its own matches, so pass the merged set — existing
-   * attachments plus additions). Returns the refreshed coverage.
-   */
-  setCoverageItem(roomId: string, itemId: string, documentIds: string[]): Promise<Coverage> {
-    return this.request<Coverage>('PUT', `/rooms/${roomId}/coverage/items/${itemId}`, {
-      json: { documentIds },
-    })
-  }
-
-  // ── Control plane (bearer auth): the signed-in user, not a room key ──────
-
-  /** The signed-in user; the first call also provisions their lite org. */
-  getMe(): Promise<LiteMe> {
-    return this.request<LiteMe>('GET', '/me')
-  }
-
-  /** Every room in the user's org — how OAuth login discovers what to bind to. */
-  listRooms(): Promise<LiteRoom[]> {
-    return this.request<LiteRoom[]>('GET', '/rooms')
-  }
-
-  /** Create a room in the user's org — the zero-room first-login path. */
-  createRoom(name: string): Promise<LiteRoom> {
-    return this.request<LiteRoom>('POST', '/rooms', { json: { name } })
-  }
-
-  /** Mint a room-scoped key (owner/admin only). The raw key is returned exactly once. */
-  mintApiKey(roomId: string, name: string): Promise<MintedApiKey> {
-    // Permissions are explicit (not the server default) so the CLI's contract
-    // is visible here: read + download + organize, never room management.
-    return this.request<MintedApiKey>('POST', `/rooms/${roomId}/api-keys`, {
-      json: { name, permissions: ['room:view', 'room:download', 'room:edit'] },
-    })
-  }
-
-  /** Revoke a key — how a re-login retires the key it replaces. */
-  revokeApiKey(roomId: string, keyId: string): Promise<void> {
-    return this.request<void>('POST', `/rooms/${roomId}/api-keys/${keyId}/revoke`, {
-      expectEmpty: true,
-    })
+  revokeApiKey(keyId: string): Promise<void> {
+    return this.request<void>('POST', `/api-keys/${keyId}/revoke`, { expectEmpty: true })
   }
 }
 
 /**
- * The deployment's public WorkOS client id — the OAuth bootstrap. Standalone
+ * The server's public WorkOS client id, the OAuth bootstrap. Standalone
  * and UNauthenticated: it runs before any credential exists.
  */
 export async function fetchAuthConfig(baseUrl: string): Promise<{ clientId: string }> {
@@ -427,14 +521,46 @@ export async function fetchAuthConfig(baseUrl: string): Promise<{ clientId: stri
   return (await res.json()) as { clientId: string }
 }
 
+export async function finishFirmChoice(
+  baseUrl: string,
+  pendingToken: string,
+  organizationId: string,
+): Promise<TokenGrant> {
+  let res: Response
+  try {
+    res = await fetch(`${baseUrl}${API_PREFIX}/cli/organization-selection`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'User-Agent': userAgent() },
+      body: JSON.stringify({ pendingAuthenticationToken: pendingToken, organizationId }),
+    })
+  } catch (err) {
+    throw toFetchApiError(baseUrl, err as Error)
+  }
+  if (!res.ok) throw await toApiError(res)
+  const session = (await res.json()) as { accessToken: string; refreshToken: string; email?: string | null }
+  return {
+    access_token: session.accessToken,
+    refresh_token: session.refreshToken,
+    user: session.email ? { email: session.email } : undefined,
+  }
+}
+
+function hasMessage(detail: unknown): detail is { message: string } {
+  return (
+    typeof detail === 'object' &&
+    detail !== null &&
+    'message' in detail &&
+    typeof detail.message === 'string'
+  )
+}
+
 async function toApiError(res: Response): Promise<ApiError> {
   let detail = res.statusText || `HTTP ${res.status}`
   try {
     const data = (await res.json()) as { detail?: unknown }
     if (typeof data?.detail === 'string') detail = data.detail
+    else if (hasMessage(data?.detail)) detail = data.detail.message
     else if (data?.detail != null) detail = JSON.stringify(data.detail)
-  } catch {
-    // Non-JSON error body — keep the status text.
-  }
+  } catch {}
   return new ApiError(res.status, detail)
 }

@@ -41,7 +41,6 @@ export async function lsCommand(
     byFolder.set(key, list)
   }
 
-  // Folders alphabetically; Unsorted always last.
   const folders = [...byFolder.keys()].sort((a, b) => {
     if (a === UNSORTED) return 1
     if (b === UNSORTED) return -1
@@ -66,6 +65,5 @@ export async function lsCommand(
 
 function statusLabel(d: DocumentSummary): string {
   const text = d.status || 'unknown'
-  // 'processing' is the known in-flight state; anything else is treated as done.
   return text === 'processing' ? output.colors.yellow(text) : output.colors.green(text)
 }

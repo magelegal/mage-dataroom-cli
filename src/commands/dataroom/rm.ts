@@ -8,7 +8,7 @@ import { joinFolder } from '../../walk'
  * Delete a document, or a folder with `--folder`.
  *
  * A document target may be its id, its name, or `folder/name` to disambiguate.
- * Folder deletes are calm: the folder's documents move to Unsorted, never gone.
+ * A folder is deleted only once it holds no documents.
  */
 export async function rmCommand(
   target: string,
@@ -19,7 +19,7 @@ export async function rmCommand(
   if (opts.folder) {
     const path = joinFolder(target)
     if (!path) throw new CliError('A folder path is required.')
-    await confirm(`Delete folder "${path}"? Its documents move to Unsorted (they are not deleted).`, opts.yes)
+    await confirm(`Delete folder "${path}"? Mage deletes it only if it holds no documents.`, opts.yes)
     const res = await client.deleteFolder(roomId, path)
     if (opts.json) output.printJson(res)
     else output.success(`Deleted folder "${path}".`)
@@ -29,7 +29,7 @@ export async function rmCommand(
   const docs = await client.listDocuments(roomId)
   const match = resolveDocument(docs, target)
   await confirm(`Delete document "${match.name}"? This cannot be undone.`, opts.yes)
-  await client.deleteDocument(roomId, match.id)
+  await client.deleteDocument(match.id)
   if (opts.json) output.printJson({ deleted: match.id, name: match.name })
   else output.success(`Deleted "${match.name}".`)
 }

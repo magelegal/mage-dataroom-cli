@@ -9,7 +9,6 @@ interface Call {
 }
 
 let calls: Call[]
-/** Queue of responses; the last entry repeats. */
 let responses: Array<() => Response>
 const realFetch = globalThis.fetch
 
@@ -51,7 +50,6 @@ const DEVICE: DeviceAuthorization = {
   interval: 5,
 }
 
-/** Instant sleeps that record the requested delays; a fake clock advanced by them. */
 function fakeTime() {
   const sleeps: number[] = []
   let clock = 0
@@ -86,7 +84,7 @@ test('pollForTokens keeps polling through authorization_pending, then returns th
   const tokens = await pollForTokens('client_x', DEVICE, time.hooks)
 
   expect(tokens.access_token).toBe('at1')
-  expect(time.sleeps).toEqual([5000, 5000, 5000]) // one sleep before every poll
+  expect(time.sleeps).toEqual([5000, 5000, 5000])
   const poll = calls[0]!
   expect(poll.url).toBe('https://api.workos.com/user_management/authenticate')
   expect(poll.body.get('grant_type')).toBe('urn:ietf:params:oauth:grant-type:device_code')
@@ -107,7 +105,7 @@ test('access_denied and the device-code deadline become clean CliErrors', async 
   expect(pollForTokens('client_x', DEVICE, fakeTime().hooks)).rejects.toThrow('denied in the browser')
 
   responses = [() => oauthError('authorization_pending')]
-  const short = { ...DEVICE, expires_in: 12 } // dies after two 5s polls
+  const short = { ...DEVICE, expires_in: 12 }
   expect(pollForTokens('client_x', short, fakeTime().hooks)).rejects.toThrow('expired before it was approved')
 })
 

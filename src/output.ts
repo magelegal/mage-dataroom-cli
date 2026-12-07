@@ -1,10 +1,3 @@
-/**
- * Output routing.
- *
- * Data (the thing you'd pipe — `ls` rows, `--json` payloads) goes to stdout.
- * Human chatter (progress, confirmations, success ticks) goes to stderr, so a
- * pipe stays clean. `--json` mode silences the chatter entirely.
- */
 import pc from 'picocolors'
 
 let jsonMode = false
@@ -33,6 +26,10 @@ export function failure(msg: string): void {
 /** Errors always print (even in --json mode), always to stderr. */
 export function printError(msg: string): void {
   process.stderr.write(`${pc.red('✗')} ${msg}\n`)
+}
+
+export function printEvenInJsonMode(text: string): void {
+  process.stderr.write(text)
 }
 
 /** stdout data. */

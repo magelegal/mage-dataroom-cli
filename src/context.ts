@@ -1,10 +1,3 @@
-/**
- * Resolve a ready-to-use client + room id for the commands that act on a room.
- *
- * A room-scoped key does not carry its room id, so when none is configured we
- * ask the API which room the key belongs to (`/cli/context`). That makes
- * `MAGE_API_KEY` alone sufficient for a headless agent — no room id to wire up.
- */
 import { MageClient } from './client'
 import { resolveSettings } from './config'
 
@@ -16,27 +9,29 @@ export class CliError extends Error {
   }
 }
 
+export const SIGN_IN_AGAIN =
+  'The Mage data room now signs in through Mage. Run `mage login` to sign in again.'
+
+export const CHOOSE_A_ROOM =
+  'No deal is chosen yet. Run `mage use <deal>` (see `mage rooms`), or set MAGE_ROOM_ID for headless use.'
+
 export interface RunContext {
   client: MageClient
   roomId: string
+  roomName?: string
   baseUrl: string
 }
 
 export async function buildContext(opts: { apiUrl?: string }): Promise<RunContext> {
   const settings = resolveSettings(opts)
   if (!settings.apiKey) {
-    // A browser login with zero rooms leaves a session but no key yet.
     throw new CliError(
-      settings.oauth
-        ? 'No room is bound yet. Run `mage use <room>` (see `mage rooms`).'
-        : 'Not logged in. Run `mage login`, or set MAGE_API_KEY for headless use.',
+      settings.signedInBeforeMove
+        ? SIGN_IN_AGAIN
+        : 'Not logged in. Run `mage login`, or set MAGE_API_KEY and MAGE_ROOM_ID for headless use.',
     )
   }
+  if (!settings.roomId) throw new CliError(CHOOSE_A_ROOM)
   const client = new MageClient(settings.baseUrl, settings.apiKey)
-  let roomId = settings.roomId
-  if (!roomId) {
-    // Key-only auth (e.g. an agent with just MAGE_API_KEY): discover the room.
-    roomId = (await client.getContext()).roomId
-  }
-  return { client, roomId, baseUrl: settings.baseUrl }
+  return { client, roomId: settings.roomId, roomName: settings.roomName, baseUrl: settings.baseUrl }
 }

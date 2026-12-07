@@ -1,26 +1,39 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
   "name": "com.magelegal/dataroom",
-  "description": "Operate a Mage data room from an AI agent: list, upload, and organize documents, work the readiness checklist, and download files. Key-scoped to one room.",
+  "description": "Operate a Mage data room from an AI agent: list, upload, and organize documents, and download files. The key acts as its maker, on their deals only.",
   "repository": {
     "url": "https://github.com/magelegal/mage-dataroom-cli",
     "source": "github"
   },
-  "version": "0.7.0",
+  "version": "0.8.0",
   "packages": [
     {
       "registry_type": "npm",
       "identifier": "@magelegal/cli",
-      "version": "0.7.0",
-      "transport": { "type": "stdio" },
+      "version": "0.8.0",
+      "transport": {
+        "type": "stdio"
+      },
       "runtime_hint": "npx",
-      "package_arguments": [{ "type": "positional", "value": "mcp" }],
+      "package_arguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
       "environment_variables": [
         {
           "name": "MAGE_API_KEY",
-          "description": "Room-scoped API key (mint one under Settings → API keys in your data room)",
+          "description": "Mage API key (make one under Settings, API keys)",
           "is_required": true,
           "is_secret": true
+        },
+        {
+          "name": "MAGE_ROOM_ID",
+          "description": "The deal to work in (its id, from mage rooms)",
+          "is_required": true,
+          "is_secret": false
         }
       ]
     }

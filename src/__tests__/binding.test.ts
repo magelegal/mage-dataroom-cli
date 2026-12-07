@@ -2,30 +2,16 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bindRoom, chooseRoom } from '../binding'
-import type { LiteRoom } from '../client'
+import { chooseRoom, mintCliKey } from '../binding'
+import type { Room } from '../client'
 import { MageClient } from '../client'
 import { loadConfig, saveConfig } from '../config'
-import { CliError } from '../context'
 
-function room(overrides: Partial<LiteRoom>): LiteRoom {
-  return {
-    id: 'room_a',
-    name: 'Seed Round',
-    companyName: null,
-    fundingStage: null,
-    documentCount: 3,
-    status: 'active',
-    createdAt: '2026-01-01T00:00:00Z',
-    teamNdaRequired: false,
-    teamNdaAccepted: true,
-    ...overrides,
-  }
+function room(overrides: Partial<Room>): Room {
+  return { id: 'room_a', name: 'Seed Round', documentCount: 3, ...overrides }
 }
 
 const ROOMS = [room({}), room({ id: 'room_b', name: 'Series A' })]
-
-// ── chooseRoom (selector resolution; the interactive picker needs a TTY) ────
 
 test('chooseRoom matches an exact id, then a case-insensitive exact name', async () => {
   expect((await chooseRoom(ROOMS, 'room_b')).name).toBe('Series A')
@@ -33,17 +19,15 @@ test('chooseRoom matches an exact id, then a case-insensitive exact name', async
 })
 
 test('chooseRoom rejects an unknown selector, an ambiguous name, and an empty org', async () => {
-  expect(chooseRoom(ROOMS, 'Bridge')).rejects.toThrow('No room matches "Bridge"')
+  await expect(chooseRoom(ROOMS, 'Bridge')).rejects.toThrow('No deal matches "Bridge"')
   const dupes = [...ROOMS, room({ id: 'room_c', name: 'series a' })]
-  expect(chooseRoom(dupes, 'Series A')).rejects.toThrow('Several rooms are named')
-  expect(chooseRoom([], undefined)).rejects.toThrow('no data rooms yet')
+  await expect(chooseRoom(dupes, 'Series A')).rejects.toThrow('Several deals are named')
+  await expect(chooseRoom([], undefined)).rejects.toThrow('no deals yet')
 })
 
 test('chooseRoom auto-picks the only room without prompting', async () => {
   expect((await chooseRoom([ROOMS[0]!], undefined)).id).toBe('room_a')
 })
-
-// ── bindRoom (mint + retire + persist; fetch mocked, config in a tmp dir) ───
 
 let tmp: string
 let requests: Array<{ url: string; body?: string }>
@@ -76,43 +60,32 @@ afterEach(() => {
 
 const bearer = () => new MageClient('https://api.example.com', { kind: 'bearer', token: 'jwt' })
 
-test('bindRoom mints a key, retires the CLI-minted key it replaces, and persists the binding', async () => {
+test('mintCliKey makes a key, retires the CLI-made key it replaces, and forgets the old deal', async () => {
   saveConfig({ apiKey: 'mk_live_old', apiKeyId: 'key_old', roomId: 'room_old', baseUrl: 'https://api.example.com' })
 
-  const minted = await bindRoom(bearer(), ROOMS[1]!, 'https://api.example.com')
+  const minted = await mintCliKey(bearer(), 'https://api.example.com')
 
   expect(minted.key).toBe('mk_live_new')
-  expect(requests[0]!.url).toContain('/rooms/room_b/api-keys')
-  expect(requests[1]!.url).toContain('/rooms/room_old/api-keys/key_old/revoke')
+  expect(requests[0]!.url).toBe('https://api.example.com/api/v1/api-keys')
+  expect(JSON.parse(requests[0]!.body!)).toMatchObject({ access: ['download', 'organize'] })
+  expect(requests[1]!.url).toBe('https://api.example.com/api/v1/api-keys/key_old/revoke')
   const cfg = loadConfig()
-  expect(cfg).toMatchObject({ apiKey: 'mk_live_new', apiKeyId: 'key_new', roomId: 'room_b', roomName: 'Series A' })
+  expect(cfg).toMatchObject({ apiKey: 'mk_live_new', apiKeyId: 'key_new' })
+  expect(cfg.roomId).toBeUndefined()
 })
 
-test('bindRoom never revokes a hand-minted key (no stored id) and survives a failed revoke', async () => {
-  saveConfig({ apiKey: 'mk_live_manual', roomId: 'room_old' }) // no apiKeyId — hand-minted
-  await bindRoom(bearer(), ROOMS[0]!, 'https://api.example.com')
+test('mintCliKey never revokes a hand-made key, nor one made on another server, and survives a failed revoke', async () => {
+  saveConfig({ apiKey: 'mk_live_manual', baseUrl: 'https://api.example.com' })
+  await mintCliKey(bearer(), 'https://api.example.com')
+  saveConfig({ apiKey: 'mk_live_old', apiKeyId: 'key_old', baseUrl: 'https://old.example.com' })
+  await mintCliKey(bearer(), 'https://api.example.com')
   expect(requests.some((r) => r.url.includes('/revoke'))).toBe(false)
 
-  // A revoke that 404s (role changed, room gone) must not break the bind.
-  saveConfig({ apiKey: 'mk_live_cli', apiKeyId: 'key_x', roomId: 'room_gone' })
+  saveConfig({ apiKey: 'mk_live_cli', apiKeyId: 'key_x', baseUrl: 'https://api.example.com' })
   globalThis.fetch = (async (url: unknown) => {
     if (String(url).endsWith('/revoke')) return new Response('{"detail":"API key not found"}', { status: 404 })
     return mintResponse()
   }) as typeof fetch
-  await bindRoom(bearer(), ROOMS[1]!, 'https://api.example.com')
+  await mintCliKey(bearer(), 'https://api.example.com')
   expect(loadConfig().apiKey).toBe('mk_live_new')
-})
-
-test('a 404 on mint (the admin gate) becomes the owner/admin guidance, not "room not found"', async () => {
-  mintResponse = () =>
-    new Response('{"detail":"Room not found"}', { status: 404, headers: { 'content-type': 'application/json' } })
-
-  try {
-    await bindRoom(bearer(), ROOMS[0]!, 'https://api.example.com')
-    throw new Error('expected a rejection')
-  } catch (err) {
-    expect(err).toBeInstanceOf(CliError)
-    expect((err as CliError).message).toContain('owner or admin')
-    expect((err as CliError).message).toContain('mage login <key>')
-  }
 })

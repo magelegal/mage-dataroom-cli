@@ -1,12 +1,11 @@
-import { beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { MageConfig, ResolvedSettings, StoredOAuth } from '../config'
 import { getSession, loginSession } from '../session'
-import type { TokenGrant } from '../workos'
-import { OAuthError } from '../workos'
+import type { DeviceAuthorization, TokenGrant } from '../workos'
+import { OAuthError, pollForTokens } from '../workos'
 
-const SETTINGS: ResolvedSettings = { baseUrl: 'https://api.example.com' }
+const SETTINGS: ResolvedSettings = { baseUrl: 'https://api.example.com', signedInBeforeMove: false }
 
-/** A JWT whose only meaningful claim is `exp` (epoch seconds). */
 function jwtWithExp(exp: number): string {
   return `h.${Buffer.from(JSON.stringify({ exp })).toString('base64url')}.s`
 }
@@ -32,11 +31,11 @@ const baseHooks = {
     persisted.push(o)
     config = { ...config, oauth: o }
   },
-  now: () => 1_000_000_000_000, // epoch ms; exp checks compare against this
+  now: () => 1_000_000_000_000,
 }
 
 test('a fresh cached session is returned without any network call', async () => {
-  const freshExp = 1_000_000_000 + 3600 // an hour past `now`
+  const freshExp = 1_000_000_000 + 3600
   config.oauth = { accessToken: jwtWithExp(freshExp), refreshToken: 'rt1', clientId: 'c1' }
 
   const session = await getSession(SETTINGS, {
@@ -54,7 +53,7 @@ test('a fresh cached session is returned without any network call', async () => 
 })
 
 test('a stale session refreshes and PERSISTS the rotated refresh token', async () => {
-  const staleExp = 1_000_000_000 + 30 // inside the 60s buffer
+  const staleExp = 1_000_000_000 + 30
   config.oauth = { accessToken: jwtWithExp(staleExp), refreshToken: 'rt-old', clientId: 'c1' }
   const refreshCalls: string[] = []
 
@@ -68,7 +67,6 @@ test('a stale session refreshes and PERSISTS the rotated refresh token', async (
 
   expect(refreshCalls).toEqual(['rt-old'])
   expect(session.accessToken).toBe('at-new')
-  // The single-use token was rotated — the replacement must hit disk.
   expect(persisted).toHaveLength(1)
   expect(persisted[0]!.refreshToken).toBe('rt-new')
   expect(persisted[0]!.clientId).toBe('c1')
@@ -162,7 +160,99 @@ test('loginSession always runs the flow, honors MAGE_OAUTH_CLIENT_ID, and persis
     },
   })
 
-  expect(flowClients).toEqual(['c-env']) // ran even though a live session was cached
+  expect(flowClients).toEqual(['c-env'])
   expect(session.email).toBe('founder@example.com')
   expect(persisted).toHaveLength(1)
+})
+
+describe('a person in more than one firm', () => {
+  const realFetch = globalThis.fetch
+  const DEVICE: DeviceAuthorization = {
+    device_code: 'dev_1',
+    user_code: 'BCDF-GHJK',
+    verification_uri: 'https://auth.example.com/device',
+    verification_uri_complete: 'https://auth.example.com/device?user_code=BCDF-GHJK',
+    expires_in: 300,
+    interval: 1,
+  }
+  const FIRMS = [
+    { id: 'org_example_law', name: 'ExampleLaw LLP' },
+    { id: 'org_exampleco', name: 'ExampleCo' },
+  ]
+  let choices: Array<Record<string, unknown>>
+
+  beforeEach(() => {
+    process.env.MAGE_OAUTH_CLIENT_ID = 'c1'
+    choices = []
+    globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+      const json = { 'content-type': 'application/json' }
+      if (String(url) === 'https://api.workos.com/user_management/authenticate') {
+        return new Response(
+          JSON.stringify({
+            code: 'organization_selection_required',
+            message: 'The user must choose an organization to finish their authentication.',
+            pending_authentication_token: 'pending_1',
+            organizations: FIRMS,
+          }),
+          { status: 403, headers: json },
+        )
+      }
+      if (String(url) === `${SETTINGS.baseUrl}/api/v1/cli/organization-selection`) {
+        choices.push(JSON.parse(String(init?.body)))
+        return new Response(
+          JSON.stringify({ accessToken: 'at-firm', refreshToken: 'rt-firm', email: 'founder@example.com' }),
+          { status: 200, headers: json },
+        )
+      }
+      throw new Error(`unexpected fetch ${String(url)}`)
+    }) as typeof fetch
+  })
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+  })
+
+  const deviceFlow = (clientId: string) => pollForTokens(clientId, DEVICE, { sleep: async () => {}, now: () => 0 })
+
+  test('headless, the CLI lists the firms and signs in to the one --org names', async () => {
+    await expect(loginSession(SETTINGS, { ...baseHooks, deviceFlow, isInteractive: false })).rejects.toThrow(
+      'Run `mage login --org <id>` with one of these firms:\n  org_example_law  ExampleLaw LLP\n  org_exampleco  ExampleCo',
+    )
+    expect(choices).toEqual([])
+
+    const session = await loginSession(SETTINGS, {
+      ...baseHooks,
+      deviceFlow,
+      isInteractive: false,
+      organizationId: 'org_exampleco',
+    })
+
+    expect(choices).toEqual([{ pendingAuthenticationToken: 'pending_1', organizationId: 'org_exampleco' }])
+    expect(session).toMatchObject({ accessToken: 'at-firm', refreshToken: 'rt-firm', email: 'founder@example.com' })
+    expect(persisted).toHaveLength(1)
+  })
+
+  test('at a terminal, the person picks a firm from the list WorkOS sent', async () => {
+    const offered: string[][] = []
+
+    await loginSession(SETTINGS, {
+      ...baseHooks,
+      deviceFlow,
+      isInteractive: true,
+      chooseFirm: async (firms) => {
+        offered.push(firms.map((f) => f.name))
+        return firms[0]!.id
+      },
+    })
+
+    expect(offered).toEqual([['ExampleLaw LLP', 'ExampleCo']])
+    expect(choices).toEqual([{ pendingAuthenticationToken: 'pending_1', organizationId: 'org_example_law' }])
+  })
+
+  test('an --org the person is not in is refused before any firm is chosen', async () => {
+    await expect(
+      loginSession(SETTINGS, { ...baseHooks, deviceFlow, isInteractive: false, organizationId: 'org_other' }),
+    ).rejects.toThrow('You are not in a firm with the id org_other.')
+    expect(choices).toEqual([])
+  })
 })

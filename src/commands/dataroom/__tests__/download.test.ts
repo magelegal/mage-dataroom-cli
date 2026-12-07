@@ -6,8 +6,6 @@ import { join } from 'node:path'
 import type { DocumentSummary } from '../../../client'
 import { downloadCommand, safeLocalPath } from '../download'
 
-// ── safeLocalPath: nothing the server stores may escape the dest root ───────
-
 test('safeLocalPath strips traversal, absolute prefixes, and drive letters', () => {
   expect(safeLocalPath(null, 'a.pdf')).toBe('a.pdf')
   expect(safeLocalPath('Corporate/Charters', 'b.pdf')).toBe(join('Corporate', 'Charters', 'b.pdf'))
@@ -17,8 +15,6 @@ test('safeLocalPath strips traversal, absolute prefixes, and drive letters', () 
   expect(safeLocalPath('Folder', '..bad')).toBe(join('Folder', 'bad'))
   expect(safeLocalPath('Folder', '')).toBe(join('Folder', 'document'))
 })
-
-// ── downloadCommand against a faked client + faked S3 fetch ─────────────────
 
 const DOCS: DocumentSummary[] = [
   { id: 'd1', name: 'Charter.pdf', folderPath: 'Corporate' },
@@ -31,15 +27,14 @@ const realFetch = globalThis.fetch
 
 const fakeClient = {
   listDocuments: mock(async () => DOCS),
-  getContext: mock(async () => ({ roomId: 'room1', roomName: 'ExampleCo Raise', keyName: 'k' })),
-  getDocumentUrl: mock(async (_roomId: string, docId: string) => ({
+  getDocumentUrl: mock(async (docId: string) => ({
     url: `https://s3/presigned/${docId}`,
-    isPdfDerivative: false,
+    filename: 'x',
   })),
 }
 
 mock.module('../../../context', () => ({
-  buildContext: async () => ({ client: fakeClient, roomId: 'room1' }),
+  buildContext: async () => ({ client: fakeClient, roomId: 'room1', roomName: 'ExampleCo Raise' }),
   CliError: class CliError extends Error {},
 }))
 
@@ -76,7 +71,6 @@ test("'.' is the explicit whole-room target (whole room into a chosen dest)", as
 test('a folder target recurses with ls prefix semantics, relative to the folder', async () => {
   await downloadCommand('Corporate', dest, { json: true })
 
-  // Paths inside dest are relative to the requested folder — not re-nested.
   expect(readFileSync(join(dest, 'Charter.pdf'), 'utf8')).toBe('bytes-of-d1')
   expect(readFileSync(join(dest, 'Minutes', 'Minutes.pdf'), 'utf8')).toBe('bytes-of-d2')
   expect(existsSync(join(dest, 'Notes.txt'))).toBe(false)
@@ -90,8 +84,6 @@ test('a folder/name target downloads exactly one document', async () => {
 })
 
 test('a renamed document saves under the file name the server serves', async () => {
-  // The display name can hold a slash and lose its extension; the served
-  // file name keeps the upload's extension and has no separators.
   fakeClient.listDocuments.mockImplementationOnce(async () => [
     { id: 'd4', name: 'Board consent 3/15/2024', fileName: 'Board consent 3-15-2024.pdf', folderPath: null },
     { id: 'd5', name: 'Bylaws', fileName: 'Bylaws.pdf', folderPath: 'Corporate' },
@@ -102,7 +94,6 @@ test('a renamed document saves under the file name the server serves', async () 
 
   expect(readFileSync(join(dest, 'Board consent 3-15-2024.pdf'), 'utf8')).toBe('bytes-of-d4')
   expect(readFileSync(join(dest, 'Corporate', 'Bylaws.pdf'), 'utf8')).toBe('bytes-of-d5')
-  // A server that sends no file name still gets the document's name.
   expect(readFileSync(join(dest, 'Corporate', 'Charter.pdf'), 'utf8')).toBe('bytes-of-d1')
 })
 
@@ -120,17 +111,17 @@ test('a partial failure downloads the rest and sets the exit code', async () => 
   expect(process.exitCode).toBe(1)
 })
 
-test('a key minted without room:download surfaces the re-mint message once', async () => {
+test('a key that cannot download says how to get one that can, once', async () => {
   const { ApiError } = await import('../../../client')
   fakeClient.getDocumentUrl.mockImplementation(async () => {
-    throw new ApiError(403, '{"code":"missing_permission","permission":"room:download"}')
+    throw new ApiError(403, "This API key can't download documents.")
   })
 
   await expect(downloadCommand(undefined, dest, { json: true })).rejects.toThrow(
-    /re-mint it with download enabled/i,
+    /Make a key that can under Settings, API keys/,
   )
-  fakeClient.getDocumentUrl.mockImplementation(async (_roomId: string, docId: string) => ({
+  fakeClient.getDocumentUrl.mockImplementation(async (docId: string) => ({
     url: `https://s3/presigned/${docId}`,
-    isPdfDerivative: false,
+    filename: 'x',
   }))
 })

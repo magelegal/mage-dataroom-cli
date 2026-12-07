@@ -8,14 +8,10 @@ import { buildContext, CliError } from '../../context'
 import * as output from '../../output'
 import { resolveDocument } from './rm'
 
-// Download in bounded parallel batches, mirroring upload — a data room is
-// hundreds of files. Each file is two hops: mint a presigned URL (audited
-// server-side), then stream the bytes straight to disk.
 const CONCURRENCY = 5
 
 interface DownloadItem {
   doc: DocumentSummary
-  /** Where the file lands locally, relative to the destination root. */
   relPath: string
 }
 
@@ -47,8 +43,6 @@ export function documentFileName(doc: Pick<DocumentSummary, 'name' | 'fileName'>
   return doc.fileName || doc.name
 }
 
-/** De-collide identical local paths ("a.pdf" → "a (2).pdf") so parallel writes
-    of same-named docs in one folder can't clobber each other. */
 function dedupe(seen: Set<string>, path: string): string {
   if (!seen.has(path)) {
     seen.add(path)
@@ -68,25 +62,19 @@ function dedupe(seen: Set<string>, path: string): string {
   }
 }
 
-/** Translate the structured 403s into actions the user can take. */
 function friendlyDownloadError(err: unknown): CliError | null {
   if (!(err instanceof ApiError) || err.status !== 403) return null
-  if (err.message.includes('missing_permission')) {
+  if (err.detail.includes("can't download documents")) {
     return new CliError(
-      "This key can't download documents. Re-mint it with Download enabled " +
-        '(Settings → API keys in the data room), or run `mage login` again to get a fresh key.',
-    )
-  }
-  if (err.message.includes('nda_required')) {
-    return new CliError(
-      'This room requires accepting its NDA first. Open the room in your browser to sign it.',
+      "This API key can't download documents. Make a key that can under Settings, API keys, " +
+        'or run `mage login` again to get one.',
     )
   }
   return null
 }
 
-async function fetchToFile(client: MageClient, roomId: string, item: DownloadItem, destRoot: string) {
-  const { url } = await client.getDocumentUrl(roomId, item.doc.id)
+async function fetchToFile(client: MageClient, item: DownloadItem, destRoot: string) {
+  const { url } = await client.getDocumentUrl(item.doc.id)
   const res = await fetch(url)
   if (!res.ok || !res.body) {
     throw new Error(`file fetch failed (HTTP ${res.status})`)
@@ -108,34 +96,28 @@ export async function downloadCommand(
   dest: string | undefined,
   opts: { apiUrl?: string; json?: boolean },
 ): Promise<void> {
-  const { client, roomId } = await buildContext(opts)
+  const { client, roomId, roomName } = await buildContext(opts)
   const docs = await client.listDocuments(roomId)
 
   let selected: DocumentSummary[]
   let defaultDest: string
   let stripPrefix: string | null = null
 
-  // `.` (or `/`) is the explicit whole-room target — the only way to say
-  // "everything, into THIS dest", since a bare dest arg would parse as target.
   const normalized = target?.replace(/^\/+|\/+$/g, '').trim()
   const root = normalized === '.' ? '' : normalized
   if (!root) {
-    // Whole room → a directory named after the room.
-    const context = await client.getContext()
     selected = docs
-    defaultDest = safeLocalPath(null, context.roomName || 'data-room')
+    defaultDest = safeLocalPath(null, roomName || 'data-room')
   } else {
     const inFolder = docs.filter((d) => {
       const f = d.folderPath ?? ''
       return f === root || f.startsWith(root + '/')
     })
     if (inFolder.length > 0) {
-      // Folder target → recurse; paths inside dest are relative to the folder.
       selected = inFolder
       stripPrefix = root
       defaultDest = safeLocalPath(null, root.split('/').at(-1)!)
     } else {
-      // Single document (id, bare name, or folder/name).
       const doc = resolveDocument(docs, root)
       selected = [doc]
       stripPrefix = doc.folderPath ?? null
@@ -163,7 +145,7 @@ export async function downloadCommand(
   for (let i = 0; i < items.length; i += CONCURRENCY) {
     const batch = items.slice(i, i + CONCURRENCY)
     const settled = await Promise.allSettled(
-      batch.map((item) => fetchToFile(client, roomId, item, destRoot)),
+      batch.map((item) => fetchToFile(client, item, destRoot)),
     )
     for (const [idx, settledItem] of settled.entries()) {
       const item = batch[idx]!
@@ -171,8 +153,6 @@ export async function downloadCommand(
         results.push({ item, ok: true })
         output.success(item.relPath)
       } else {
-        // A permission/NDA 403 will fail every file the same way — surface the
-        // actionable message once instead of N identical failure lines.
         const friendly = friendlyDownloadError(settledItem.reason)
         if (friendly) throw friendly
         const error =

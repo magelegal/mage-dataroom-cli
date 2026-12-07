@@ -1,39 +1,18 @@
-/**
- * `mage mcp` — expose the data room to AI agents as an MCP server.
- *
- * Any MCP client (Claude, Cursor, or an agent framework) configured with
- * `mage mcp` and a `MAGE_API_KEY` can list, upload, organize, and read
- * documents in its room, and work the readiness checklist — the same
- * key-scoped surface the CLI commands use.
- *
- * Deliberately excluded: deletion. An agent's job in a data room is to fill
- * it, organize it, and read it; removing deal documents stays a human
- * decision in the CLI (`mage rm`) or the web app.
- */
 import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve as resolvePath, sep } from 'node:path'
 import type { DocumentSummary } from '../../client'
 import { configDir } from '../../config'
 import { buildContext, CliError, type RunContext } from '../../context'
 import { McpServer, type McpTool } from '../../mcp'
+import { cliVersion } from '../../version'
 import { collectUploads, joinFolder, type UploadItem } from '../../walk'
 import { documentFileName, safeLocalPath } from './download'
-import { attachToItem } from './readiness'
+import { categoryFor, inListOrder, resolveRequest } from './requests'
+import { documentIdsFor, respondToItem } from './respond'
 import { resolveDocument } from './rm'
-import { uploadFile } from './transport'
+import { uploadAll } from './transport'
+import { resultRows } from './upload'
 
-// Matches the CLI upload path: bounded parallelism, never one-at-a-time.
-const CONCURRENCY = 5
-
-// Baked in at build time (tsup `define`); undefined under the test runner.
-declare const __VERSION__: string
-const VERSION = typeof __VERSION__ === 'undefined' ? '0.0.0-dev' : __VERSION__
-
-/**
- * Resolve a local path through symlinks, so a link can't hide where it points.
- * A folder that doesn't exist yet resolves through its nearest existing
- * parent, with the missing part appended as written.
- */
 function realLocalPath(p: string): string {
   let head = resolvePath(p)
   const missing: string[] = []
@@ -49,13 +28,6 @@ function realLocalPath(p: string): string {
   }
 }
 
-/**
- * Why an agent may not read from or write to this local path, or null when it
- * may. Hidden files and folders (`~/.ssh`, a `.env`) and the CLI's own config
- * folder are off limits to an agent: it could be steered there by text it
- * reads, and the person never sees it happen. The `mage upload` command a
- * person types is unaffected.
- */
 function offLimitsToAgent(realPath: string): 'settings' | 'hidden' | null {
   const settings = realLocalPath(configDir())
   if (realPath === settings || realPath.startsWith(settings + sep)) return 'settings'
@@ -63,14 +35,42 @@ function offLimitsToAgent(realPath: string): 'settings' | 'hidden' | null {
   return null
 }
 
-/** Trim a document row to what an agent needs to act on it. */
+function agentUploads(paths: unknown, folder: string | null): UploadItem[] {
+  if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === 'string')) {
+    throw new CliError('`paths` must be a non-empty array of file or directory paths.')
+  }
+  const toFolder = joinFolder(folder)
+  const items: UploadItem[] = []
+  for (const p of paths) {
+    let real: string
+    try {
+      real = realpathSync(p)
+    } catch (err) {
+      throw new CliError(`Cannot read "${p}": ${(err as Error).message}`)
+    }
+    const refusal = offLimitsToAgent(real)
+    if (refusal === 'settings') {
+      throw new CliError(`An agent can't upload the CLI's settings folder: "${p}".`)
+    }
+    if (refusal === 'hidden') {
+      throw new CliError(`An agent can't upload hidden files or folders: "${p}". Use \`mage upload\`.`)
+    }
+    try {
+      items.push(...collectUploads(real, toFolder, { skipHidden: true }))
+    } catch (err) {
+      throw new CliError(`Cannot read "${p}": ${(err as Error).message}`)
+    }
+  }
+  if (items.length === 0) throw new CliError('No files found to upload.')
+  return items
+}
+
 function summarize(doc: DocumentSummary) {
   return {
     id: doc.id,
     name: doc.name,
     folderPath: doc.folderPath,
     status: doc.status,
-    category: doc.liteCategory,
     indexNumber: doc.indexNumber,
   }
 }
@@ -93,7 +93,7 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
       name: 'list_documents',
       annotations: { readOnlyHint: true },
       description:
-        'List the documents in the data room with their folder, processing status, category, and index number. Optionally scope to one folder (and its subfolders).',
+        'List the documents in the data room with their folder, processing status, and index number. Optionally scope to one folder (and its subfolders).',
       inputSchema: {
         type: 'object',
         properties: {
@@ -114,7 +114,7 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
       name: 'upload_documents',
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       description:
-        "Upload local files or whole directories into the data room, mirroring directory structure. Optionally place them in a folder and/or attach them to a readiness checklist item. Running it again uploads the files again: a file the room already holds becomes a copy of it, read once, in the folder it was sent to. Hidden files and folders, and the CLI's settings folder, are refused, and a folder's hidden entries are skipped.",
+        "Upload local files or whole directories into the data room, mirroring directory structure. Optionally place them in a folder. Running it again uploads the files again: a file the room already holds becomes a copy of it, read once, in the folder it was sent to. Hidden files and folders, and the CLI's settings folder, are refused, and a folder's hidden entries are skipped.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -124,147 +124,103 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
             description: 'Absolute or relative paths to files or directories on this machine',
           },
           folder: { type: 'string', description: 'Destination folder in the room (created as needed)' },
-          itemId: {
-            type: 'string',
-            description: 'Readiness checklist item to attach the uploads to (see get_readiness)',
-          },
         },
         required: ['paths'],
       },
       handler: async (args) => {
         const paths = args.paths
-        if (!Array.isArray(paths) || paths.length === 0 || !paths.every((p) => typeof p === 'string')) {
-          throw new CliError('`paths` must be a non-empty array of file or directory paths.')
-        }
-        const toFolder = joinFolder(typeof args.folder === 'string' ? args.folder : null)
-
-        // Every path is checked, and every file found, before the room is
-        // resolved: a refused path stops the whole call with nothing sent.
-        const items: UploadItem[] = []
-        for (const p of paths) {
-          let real: string
-          try {
-            real = realpathSync(p)
-          } catch (err) {
-            throw new CliError(`Cannot read "${p}": ${(err as Error).message}`)
-          }
-          const refusal = offLimitsToAgent(real)
-          if (refusal === 'settings') {
-            throw new CliError(`An agent can't upload the CLI's settings folder: "${p}".`)
-          }
-          if (refusal === 'hidden') {
-            throw new CliError(`An agent can't upload hidden files or folders: "${p}". Use \`mage upload\`.`)
-          }
-          try {
-            items.push(...collectUploads(real, toFolder, { skipHidden: true }))
-          } catch (err) {
-            throw new CliError(`Cannot read "${p}": ${(err as Error).message}`)
-          }
-        }
-        if (items.length === 0) throw new CliError('No files found to upload.')
+        const items = agentUploads(paths, typeof args.folder === 'string' ? args.folder : null)
         const { client, roomId } = await context()
-
-        // Fail fast on a bad checklist item id — before any bytes move.
-        const itemId = typeof args.itemId === 'string' ? args.itemId : undefined
-        if (itemId) {
-          const coverage = await client.getCoverage(roomId)
-          if (coverage.computed && !coverage.items.some((i) => i.itemId === itemId)) {
-            throw new CliError(`No checklist item "${itemId}". Call get_readiness to see the item ids.`)
-          }
-        }
-
-        const results: {
-          file: string
-          folder: string | null
-          ok: boolean
-          documentId?: string
-          error?: string
-        }[] = []
-        for (let i = 0; i < items.length; i += CONCURRENCY) {
-          const batch = items.slice(i, i + CONCURRENCY)
-          const settled = await Promise.allSettled(
-            // The same part-by-part road as `mage upload`, relay included.
-            batch.map((item) => uploadFile(client, roomId, item)),
-          )
-          settled.forEach((s, idx) => {
-            const item = batch[idx]!
-            if (s.status === 'fulfilled') {
-              results.push({
-                file: item.absPath,
-                folder: item.folderPath,
-                ok: true,
-                documentId: s.value.id,
-              })
-            } else {
-              const error = s.reason instanceof Error ? s.reason.message : String(s.reason)
-              results.push({ file: item.absPath, folder: item.folderPath, ok: false, error })
-            }
-          })
-        }
-
-        const uploadedIds = results.filter((r) => r.ok).map((r) => r.documentId!)
-        let attachedToItem: { itemId: string; status: string | null } | undefined
-        if (itemId && uploadedIds.length > 0) {
-          const coverage = await attachToItem(client, roomId, itemId, uploadedIds)
-          attachedToItem = {
-            itemId,
-            status: coverage.items.find((i) => i.itemId === itemId)?.status ?? null,
-          }
-        }
-
-        return {
-          uploaded: uploadedIds.length,
-          failed: results.length - uploadedIds.length,
-          ...(attachedToItem ? { attachedToItem } : {}),
-          results,
-        }
+        const results = resultRows(await uploadAll(client, roomId, items))
+        const uploaded = results.filter((r) => r.ok).length
+        return { uploaded, failed: results.length - uploaded, results }
       },
     },
     {
-      name: 'get_readiness',
+      name: 'list_requests',
       annotations: { readOnlyHint: true },
       description:
-        "The room's readiness checklist (gap analysis): every expected item with its status (present, partial, missing, not_applicable), attached documents, and a hint for what fills it. `computed` is false until the first documents arrive.",
+        "List the deal's Request List: every request the company is asked to answer, in list order, with its number, title, section, status (Requested, In progress, Received or Not applicable) and the ids of the documents linked to it.",
       inputSchema: { type: 'object', properties: {} },
       handler: async () => {
         const { client, roomId } = await context()
-        return client.getCoverage(roomId)
+        const items = inListOrder(await client.listRequests(roomId))
+        return { count: items.length, items }
       },
     },
     {
-      name: 'attach_to_checklist_item',
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      name: 'create_request',
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
       description:
-        'Attach already-uploaded documents to a readiness checklist item (additive: existing attachments are kept). Documents may be referenced by id, name, or folder/name.',
+        "Add a request to the deal's Request List. Mage numbers it within its section and marks it Requested. Name a section as list_requests names it to file the request there; a name the list doesn't have starts a new section. Requires a key that can upload or organize.",
       inputSchema: {
         type: 'object',
         properties: {
-          itemId: { type: 'string', description: 'Checklist item id (from get_readiness)' },
+          title: { type: 'string', description: 'The request\'s title, e.g. "Board Minutes"' },
+          section: { type: 'string', description: 'The section to file it under, as list_requests names it' },
+          description: { type: 'string', description: 'What the request asks for, in a sentence' },
+        },
+        required: ['title'],
+      },
+      handler: async (args) => {
+        const title = typeof args.title === 'string' ? args.title.trim() : ''
+        if (!title) throw new CliError('`title` is required.')
+        const section = typeof args.section === 'string' ? args.section : undefined
+        const description = typeof args.description === 'string' ? args.description.trim() : ''
+        const { client, roomId } = await context()
+        const category = section ? categoryFor(await client.listRequests(roomId), section) : null
+        return client.createRequest(roomId, { title, description: description || undefined, category })
+      },
+    },
+    {
+      name: 'respond_to_request',
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      description:
+        "Respond to a request with new files from this machine, documents already in the data room, a written response, or any mix. The files are uploaded, then they and the documents are linked to the request, keeping what it already has; linking marks the request Received, as it does in Mage. A written response replaces the earlier one without changing the status, unless `received` is true. Requires a key that can upload or organize. Hidden files and folders, and the CLI's settings folder, are refused.",
+      inputSchema: {
+        type: 'object',
+        properties: {
+          request: { type: 'string', description: 'The request\'s number (e.g. "2.3") or id, from list_requests' },
+          text: { type: 'string', description: 'The written response' },
+          paths: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Files or directories on this machine to upload and link to the request',
+          },
           documents: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Documents to attach: by id, name, or folder/name',
+            description: 'Documents already in the data room to link, each by id, name, or folder/name',
           },
+          folder: { type: 'string', description: 'Folder for the uploaded files (created as needed)' },
+          received: { type: 'boolean', description: 'The text answers the request: mark it Received' },
         },
-        required: ['itemId', 'documents'],
+        required: ['request'],
       },
       handler: async (args) => {
-        const itemId = args.itemId
-        const targets = args.documents
-        if (typeof itemId !== 'string' || !itemId) throw new CliError('`itemId` is required.')
-        if (!Array.isArray(targets) || targets.length === 0 || !targets.every((t) => typeof t === 'string')) {
-          throw new CliError('`documents` must be a non-empty array of ids, names, or folder/name paths.')
+        const target = args.request
+        if (typeof target !== 'string' || !target) throw new CliError('`request` is required.')
+        const text = typeof args.text === 'string' ? args.text : undefined
+        const files =
+          args.paths === undefined ? [] : agentUploads(args.paths, typeof args.folder === 'string' ? args.folder : null)
+        const documents = args.documents ?? []
+        if (!Array.isArray(documents) || !documents.every((d) => typeof d === 'string')) {
+          throw new CliError('`documents` must be an array of document ids, names, or folder/names.')
         }
         const { client, roomId } = await context()
-        const docs = await client.listDocuments(roomId)
-        const documentIds = targets.map((t) => resolveDocument(docs, t).id)
-        const coverage = await attachToItem(client, roomId, itemId, documentIds)
-        return {
-          itemId,
-          attached: documentIds,
-          status: coverage.items.find((i) => i.itemId === itemId)?.status ?? null,
-          missingRequiredCount: coverage.missingRequiredCount,
-        }
+        const [items, documentIds] = await Promise.all([
+          client.listRequests(roomId),
+          documentIdsFor(client, roomId, documents),
+        ])
+        const item = resolveRequest(items, target)
+        const outcome = await respondToItem(client, roomId, item, {
+          files,
+          documentIds,
+          text,
+          markReceived: args.received === true,
+        })
+        const { item: answered, ...rest } = outcome
+        return { request: answered, ...rest, uploads: resultRows(outcome.uploads) }
       },
     },
     {
@@ -289,7 +245,7 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
       name: 'download_document',
       annotations: { readOnlyHint: false },
       description:
-        "Download one document to a local directory and return the saved path. Requires the key to carry the Download permission; every download lands on the room audit trail. A hidden folder, or the CLI's settings folder, is refused as the destination.",
+        "Download one document to a local directory and return the saved path. Requires a key that can download; every download lands on the deal's activity. A hidden folder, or the CLI's settings folder, is refused as the destination.",
       inputSchema: {
         type: 'object',
         properties: {
@@ -303,9 +259,6 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
         if (typeof target !== 'string' || !target) throw new CliError('`document` is required.')
         const chosen = typeof args.destDir === 'string' && args.destDir ? args.destDir : null
         const destDir = chosen ?? '.'
-        // A folder the agent chose is checked before the room is asked for
-        // anything. It may not exist yet, so it resolves through its nearest
-        // existing parent.
         if (chosen) {
           const refusal = offLimitsToAgent(realLocalPath(chosen))
           if (refusal === 'settings') {
@@ -318,14 +271,10 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
         const { client, roomId } = await context()
         const docs = await client.listDocuments(roomId)
         const doc = resolveDocument(docs, target)
-        const { url } = await client.getDocumentUrl(roomId, doc.id)
+        const { url } = await client.getDocumentUrl(doc.id)
         const res = await fetch(url)
         if (!res.ok) throw new CliError(`Download failed (HTTP ${res.status}).`)
         mkdirSync(destDir, { recursive: true })
-        // A document's name comes from whoever put it in the room, and a name
-        // the server stores may hold path separators or an absolute prefix.
-        // Strip it to a bare filename, then prove the result still sits under
-        // the folder the caller chose before anything touches the disk.
         const safeName = safeLocalPath(null, documentFileName(doc)) || doc.id
         const root = resolvePath(destDir)
         const savedTo = join(destDir, safeName)
@@ -340,8 +289,7 @@ export function buildTools(opts: { apiUrl?: string }, resolve = buildContext): M
 }
 
 export async function mcpCommand(opts: { apiUrl?: string }): Promise<void> {
-  const server = new McpServer({ name: 'mage-dataroom', version: VERSION }, buildTools(opts))
-  // stdout is the protocol channel; the one human-facing line goes to stderr.
-  process.stderr.write('mage MCP server listening on stdio (room resolves from MAGE_API_KEY on first tool call)\n')
+  const server = new McpServer({ name: 'mage-dataroom', version: cliVersion() }, buildTools(opts))
+  process.stderr.write('mage MCP server listening on stdio (the key and room resolve from MAGE_API_KEY and MAGE_ROOM_ID on first tool call)\n')
   await server.serve(process.stdin, process.stdout)
 }

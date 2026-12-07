@@ -1,19 +1,10 @@
-import { roomLines } from '../../binding'
-import { MageClient } from '../../client'
-import { resolveSettings } from '../../config'
+import { NO_ROOMS_YET, roomLines } from '../../binding'
 import * as output from '../../output'
-import { getSession } from '../../session'
+import { keyClient } from './use'
 
-/**
- * List every room in the signed-in user's organization, marking the one this
- * machine is bound to. Runs as the user (browser session), not the room key —
- * a key is deliberately blind to every room but its own. Signed out? The
- * session helper walks you through a browser re-approve on the spot.
- */
+/** List every deal this machine's key can open, marking the one in use. */
 export async function roomsCommand(opts: { apiUrl?: string; json?: boolean }): Promise<void> {
-  const settings = resolveSettings(opts)
-  const session = await getSession(settings)
-  const client = new MageClient(settings.baseUrl, { kind: 'bearer', token: session.accessToken })
+  const { client, roomId } = keyClient(opts)
   const rooms = await client.listRooms()
 
   if (opts.json) {
@@ -21,9 +12,9 @@ export async function roomsCommand(opts: { apiUrl?: string; json?: boolean }): P
     return
   }
   if (rooms.length === 0) {
-    output.info('Your organization has no data rooms yet. Create one in the Mage web app.')
+    output.info(NO_ROOMS_YET)
     return
   }
-  output.out(roomLines(rooms, settings.roomId))
-  if (settings.roomId) output.info('\n* = the room this machine is bound to. Switch with `mage use <room>`.')
+  output.out(roomLines(rooms, roomId))
+  if (roomId) output.info('\n* = the deal this machine uploads into. Switch with `mage use <deal>`.')
 }

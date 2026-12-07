@@ -1,24 +1,13 @@
-/**
- * The control-plane session: acting as the signed-in USER (not a room key).
- *
- * Only three commands need this — `login`, `rooms`, and `use` — to list the
- * org's rooms and mint/revoke the CLI's room key. Data commands run on the
- * long-lived key and never touch any of it.
- *
- * The session is a cached WorkOS token pair in the config file. Access tokens
- * live ~5 minutes; refresh tokens are SINGLE-USE (each refresh rotates in a
- * replacement), so every rotation is persisted immediately and config writes
- * are atomic. When the session is dead (revoked / expired), we fall back to a
- * fresh browser device flow — with a live AuthKit session in the browser
- * that's a quick re-approve, not a full sign-in.
- */
 import { spawn } from 'node:child_process'
-import { ApiError, fetchAuthConfig } from './client'
+import { ApiError, fetchAuthConfig, finishFirmChoice } from './client'
 import type { ResolvedSettings, StoredOAuth } from './config'
 import { loadConfig, updateConfig } from './config'
 import { CliError } from './context'
-import type { DeviceAuthorization, TokenGrant } from './workos'
+import * as output from './output'
+import { promptSelect } from './prompt'
+import type { DeviceAuthorization, Firm, TokenGrant } from './workos'
 import {
+  FirmChoiceRequired,
   OAuthError,
   decodeJwtExp,
   pollForTokens,
@@ -26,19 +15,63 @@ import {
   startDeviceAuthorization,
 } from './workos'
 
+const REFRESH_BEFORE_EXPIRY_MS = 60_000
+
 /** Injectable seams for tests; every default is the real thing. */
 export interface SessionHooks {
   refresh?: typeof refreshTokenGrant
-  /** Runs the full interactive device flow (prints instructions, polls). */
   deviceFlow?: (clientId: string) => Promise<TokenGrant>
   fetchConfig?: typeof fetchAuthConfig
   load?: typeof loadConfig
   persist?: (oauth: StoredOAuth) => void
   now?: () => number
-  /** Whether a human is present to complete a browser flow. */
   isInteractive?: boolean
-  /** Print the approval URL without launching a browser (`--no-browser`). */
   noBrowser?: boolean
+  organizationId?: string
+  chooseFirm?: (firms: Firm[]) => Promise<string>
+  finishFirmChoice?: typeof finishFirmChoice
+}
+
+function firmLines(firms: Firm[]): string {
+  return firms.map((f) => `  ${f.id}  ${f.name}`).join('\n')
+}
+
+async function chooseFirmAtPrompt(firms: Firm[]): Promise<string> {
+  output.printEvenInJsonMode(
+    `\nYou are in more than one firm in Mage. Which firm is this computer for?\n` +
+      firms.map((f, i) => `  ${i + 1}. ${f.name}`).join('\n') +
+      '\n',
+  )
+  const n = await promptSelect('Firm', firms.length)
+  return firms[n - 1]!.id
+}
+
+async function pickFirm(firms: Firm[], hooks: SessionHooks): Promise<string> {
+  if (hooks.organizationId) {
+    if (firms.some((f) => f.id === hooks.organizationId)) return hooks.organizationId
+    throw new CliError(`You are not in a firm with the id ${hooks.organizationId}. Use one of these:\n${firmLines(firms)}`)
+  }
+  const interactive = hooks.isInteractive ?? Boolean(process.stdin.isTTY)
+  if (interactive) return (hooks.chooseFirm ?? chooseFirmAtPrompt)(firms)
+  throw new CliError(
+    `You are in more than one firm in Mage. Run \`mage login --org <id>\` with one of these firms:\n${firmLines(firms)}`,
+  )
+}
+
+async function deviceFlowInOneFirm(
+  settings: ResolvedSettings,
+  clientId: string,
+  hooks: SessionHooks,
+): Promise<TokenGrant> {
+  try {
+    return hooks.deviceFlow
+      ? await hooks.deviceFlow(clientId)
+      : await runInteractiveDeviceFlow(clientId, { noBrowser: hooks.noBrowser })
+  } catch (err) {
+    if (!(err instanceof FirmChoiceRequired)) throw err
+    const organizationId = await pickFirm(err.firms, hooks)
+    return (hooks.finishFirmChoice ?? finishFirmChoice)(settings.baseUrl, err.pendingToken, organizationId)
+  }
 }
 
 function persistGrant(clientId: string, grant: TokenGrant, hooks: SessionHooks): StoredOAuth {
@@ -63,9 +96,6 @@ export async function resolveClientId(settings: ResolvedSettings, hooks: Session
   try {
     return (await (hooks.fetchConfig ?? fetchAuthConfig)(settings.baseUrl)).clientId
   } catch (err) {
-    // A 404 means this deployment predates the auth-config endpoint (a freshly
-    // published CLI can be ahead of a not-yet-promoted API). Say so plainly
-    // instead of surfacing a bare "Not Found".
     if (err instanceof ApiError && err.status === 404) {
       throw new CliError(
         'Browser login isn’t enabled on this deployment yet. Use `mage login <key>` meanwhile.',
@@ -79,8 +109,6 @@ export async function resolveClientId(settings: ResolvedSettings, hooks: Session
 export function browserCommand(url: string, platform: NodeJS.Platform): { cmd: string; args: string[] } | null {
   if (platform === 'darwin') return { cmd: 'open', args: [url] }
   if (platform === 'linux') return { cmd: 'xdg-open', args: [url] }
-  // `start` is a cmd built-in; the empty string is the window title so a URL
-  // containing separators is never mistaken for one.
   if (platform === 'win32') return { cmd: 'cmd', args: ['/c', 'start', '', url] }
   return null
 }
@@ -105,7 +133,6 @@ export function deviceApprovalInstructions(
   )
 }
 
-/** Best-effort `open <url>`; a browser that won't open is never fatal — the URL is printed. */
 function tryOpenBrowser(url: string): void {
   const opener = browserCommand(url, process.platform)
   if (!opener) return
@@ -113,31 +140,22 @@ function tryOpenBrowser(url: string): void {
     const child = spawn(opener.cmd, opener.args, { detached: true, stdio: 'ignore', windowsHide: true })
     child.on('error', () => {})
     child.unref()
-  } catch {
-    // Ignore — the printed URL is the fallback.
-  }
+  } catch {}
 }
 
-/** Over SSH there is no local browser to open — print the URL and stand back. */
 function isRemoteShell(): boolean {
   return Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY)
 }
 
-/**
- * The interactive browser login. Instructions go straight to stderr — even in
- * `--json` mode — because the flow cannot complete unless a human sees them;
- * stdout stays clean for machine output.
- */
 async function runInteractiveDeviceFlow(clientId: string, opts: { noBrowser?: boolean } = {}): Promise<TokenGrant> {
   const device = await startDeviceAuthorization(clientId)
   const openBrowser = !opts.noBrowser && !isRemoteShell()
-  process.stderr.write(deviceApprovalInstructions(device, openBrowser))
+  output.printEvenInJsonMode(deviceApprovalInstructions(device, openBrowser))
   if (openBrowser) tryOpenBrowser(device.verification_uri_complete)
   try {
-    // A dim dot per poll so the wait visibly breathes.
-    return await pollForTokens(clientId, device, { onPoll: () => process.stderr.write('.') })
+    return await pollForTokens(clientId, device, { onPoll: () => output.printEvenInJsonMode('.') })
   } finally {
-    process.stderr.write('\n\n')
+    output.printEvenInJsonMode('\n\n')
   }
 }
 
@@ -148,9 +166,7 @@ async function runInteractiveDeviceFlow(clientId: string, opts: { noBrowser?: bo
  */
 export async function loginSession(settings: ResolvedSettings, hooks: SessionHooks = {}): Promise<StoredOAuth> {
   const clientId = await resolveClientId(settings, hooks)
-  const grant = hooks.deviceFlow
-    ? await hooks.deviceFlow(clientId)
-    : await runInteractiveDeviceFlow(clientId, { noBrowser: hooks.noBrowser })
+  const grant = await deviceFlowInOneFirm(settings, clientId, hooks)
   return persistGrant(clientId, grant, hooks)
 }
 
@@ -161,20 +177,16 @@ export async function loginSession(settings: ResolvedSettings, hooks: SessionHoo
  */
 export async function getSession(settings: ResolvedSettings, hooks: SessionHooks = {}): Promise<StoredOAuth> {
   const now = hooks.now ?? Date.now
-  // Read from disk, not from the settings snapshot — another invocation may
-  // have rotated the refresh token since this process resolved its settings.
   const stored = (hooks.load ?? loadConfig)().oauth
 
   if (stored) {
     const exp = decodeJwtExp(stored.accessToken)
-    if (exp !== null && exp * 1000 - now() > 60_000) return stored
+    if (exp !== null && exp * 1000 - now() > REFRESH_BEFORE_EXPIRY_MS) return stored
 
     try {
       const grant = await (hooks.refresh ?? refreshTokenGrant)(stored.clientId, stored.refreshToken)
       return persistGrant(stored.clientId, grant, hooks)
     } catch (err) {
-      // Only a dead token falls through to a fresh login; network trouble etc.
-      // should surface as itself.
       if (!(err instanceof OAuthError && err.code === 'invalid_grant')) throw err
     }
   }

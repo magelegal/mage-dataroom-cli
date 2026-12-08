@@ -43,9 +43,10 @@ for a convenience.
 
 ## Releasing
 
-- The mirror runs on prod promotion (a monorepo push to `main`). A bumped `version` in
-  `package.json` gets a version tag automatically, and the public repo's release workflow
-  publishes to npm via trusted publishing (OIDC, tokenless).
+- The mirror runs on prod promotion (a monorepo push to `main`) and publishes nothing. A
+  release is a manual run of the mirror workflow from `main`: it tags `v<version>` from
+  `package.json` on the public repo, and the public repo's release workflow publishes that
+  tag to npm via trusted publishing (OIDC, tokenless) under the `latest` dist-tag.
 - npm trusts the release workflow through the package's Trusted Publisher setting on
   npmjs.com, which names the public repo and the workflow file (release.yml) and accepts
   only a GitHub-hosted runner. Renaming either stops publishing until that setting is

@@ -1,6 +1,7 @@
 {
   "name": "@magelegal/cli",
   "version": "0.8.0",
+  "mcpName": "com.magelegal/dataroom",
   "description": "Upload and organize a Mage data room from the command line \u2014 built for humans and AI agents.",
   "type": "module",
   "bin": {

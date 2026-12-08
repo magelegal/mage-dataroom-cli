@@ -130,6 +130,10 @@ test('browser login makes the CLI its own key and, with no deals, stores it and 
     }
     if (u.endsWith('/api/v1/api-keys')) {
       requests.push(`POST ${u}`)
+      const body = JSON.parse(String((init as RequestInit | undefined)?.body ?? '{}'))
+      if (typeof body.idempotencyKey !== 'string' || !body.idempotencyKey) {
+        return Response.json({ detail: [{ type: 'missing', loc: ['body', 'idempotencyKey'] }] }, { status: 422 })
+      }
       return Response.json(
         { id: 'key_new', name: 'CLI — host', keyPrefix: 'mk_live_ab', access: ['view', 'download', 'organize'], key: 'mk_live_new' },
         { status: 201 },

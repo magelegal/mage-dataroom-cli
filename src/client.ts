@@ -493,9 +493,9 @@ export class MageClient {
     }
   }
 
-  mintApiKey(name: string): Promise<MintedApiKey> {
+  mintApiKey(name: string, idempotencyKey: string): Promise<MintedApiKey> {
     return this.request<MintedApiKey>('POST', '/api-keys', {
-      json: { name, access: ['download', 'organize'] },
+      json: { name, access: ['download', 'organize'], idempotencyKey },
     })
   }
 

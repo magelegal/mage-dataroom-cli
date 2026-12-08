@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import type { MintedApiKey, Room } from './client'
 import { MageClient } from './client'
@@ -43,7 +44,7 @@ export async function chooseRoom(rooms: Room[], selector: string | undefined): P
  */
 export async function mintCliKey(bearer: MageClient, baseUrl: string): Promise<MintedApiKey> {
   const previous = loadConfig()
-  const minted = await bearer.mintApiKey(`CLI — ${hostname()}`)
+  const minted = await bearer.mintApiKey(`CLI — ${hostname()}`, randomUUID())
 
   if (previous.apiKey && previous.apiKeyId && previous.baseUrl === baseUrl) {
     try {

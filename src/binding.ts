@@ -2,10 +2,19 @@ import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import type { MintedApiKey, Room } from './client'
 import { MageClient } from './client'
-import { loadConfig, updateConfig } from './config'
+import type { MageConfig, StoredOrganization } from './config'
+import {
+  currentOrganization,
+  findOrganization,
+  loadConfig,
+  storeOrganization,
+  UNNAMED_ORGANIZATION,
+  updateConfig,
+} from './config'
 import { CliError } from './context'
 import * as output from './output'
 import { promptSelect } from './prompt'
+import type { SignedInSession } from './session'
 
 export const NO_ROOMS_YET = 'You have no deals yet. Create one in Mage, then run `mage use <deal>`.'
 
@@ -39,34 +48,72 @@ export async function chooseRoom(rooms: Room[], selector: string | undefined): P
 }
 
 /**
- * Make the CLI's own key with the signed-in session, retire the CLI-made key
- * it replaces (best-effort; only keys the CLI made carry an id), and store it.
+ * Make the CLI's own key with the signed-in session and store it under its
+ * organization (as the server names it, else as the session does), keeping
+ * the other organizations. The CLI-made key it replaces in that organization
+ * is retired (best-effort; only keys the CLI made carry an id).
  */
-export async function mintCliKey(bearer: MageClient, baseUrl: string): Promise<MintedApiKey> {
+export async function mintCliKey(
+  bearer: MageClient,
+  baseUrl: string,
+  session: SignedInSession,
+): Promise<MintedApiKey> {
   const previous = loadConfig()
   const minted = await bearer.mintApiKey(`CLI — ${hostname()}`, randomUUID())
+  const named = await new MageClient(baseUrl, minted.key).getContext().catch(() => null)
+  const id = named?.organizationId ?? session.organizationId ?? UNNAMED_ORGANIZATION
+  const name = named?.organizationName ?? session.organizationName ?? previous.organizations?.[id]?.name ?? id
 
-  if (previous.apiKey && previous.apiKeyId && previous.baseUrl === baseUrl) {
+  const replaced =
+    previous.baseUrl === baseUrl
+      ? [previous.organizations?.[id], previous.organizations?.[UNNAMED_ORGANIZATION]]
+      : []
+  const retired = new Set<string>()
+  for (const org of replaced) {
+    if (!org?.apiKeyId || retired.has(org.apiKeyId)) continue
+    retired.add(org.apiKeyId)
     try {
-      await bearer.revokeApiKey(previous.apiKeyId)
+      await bearer.revokeApiKey(org.apiKeyId)
     } catch {}
   }
 
-  updateConfig((cfg) => {
-    cfg.apiKey = minted.key
-    cfg.apiKeyId = minted.id
-    cfg.baseUrl = baseUrl
-    delete cfg.roomId
-    delete cfg.roomName
+  storeOrganization(baseUrl, id, {
+    name,
+    apiKey: minted.key,
+    apiKeyId: minted.id,
+    oauth: {
+      accessToken: session.accessToken,
+      refreshToken: session.refreshToken,
+      clientId: session.clientId,
+      ...(session.email ? { email: session.email } : {}),
+    },
   })
   return minted
 }
 
-/** Store the room this machine's uploads land in. */
+/** A stored organization by id or name, or the error listing the ones this computer is signed in to. */
+export function requireOrganization(cfg: MageConfig, selector: string): { id: string; org: StoredOrganization } {
+  const found = findOrganization(cfg, selector)
+  if (found) return found
+  const stored = Object.entries(cfg.organizations ?? {})
+  throw new CliError(
+    stored.length
+      ? `This computer isn't signed in to an organization called "${selector}". It is signed in to:\n` +
+          stored.map(([id, org]) => `  ${id}  ${org.name}`).join('\n')
+      : 'This computer isn’t signed in to any organization.',
+  )
+}
+
+export const USE_NEEDS_ROOM_ID =
+  'This computer signs in with MAGE_API_KEY, so set MAGE_ROOM_ID to the deal\'s id.'
+
+/** Store the deal this machine works in, for the current organization. */
 export function useRoom(room: Room): void {
   updateConfig((cfg) => {
-    cfg.roomId = room.id
-    cfg.roomName = room.name
+    const current = currentOrganization(cfg)
+    if (!current) throw new CliError(USE_NEEDS_ROOM_ID)
+    current.org.roomId = room.id
+    current.org.roomName = room.name
   })
 }
 

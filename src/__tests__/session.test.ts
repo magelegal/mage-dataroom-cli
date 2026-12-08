@@ -165,7 +165,7 @@ test('loginSession always runs the flow, honors MAGE_OAUTH_CLIENT_ID, and persis
   expect(persisted).toHaveLength(1)
 })
 
-describe('a person in more than one firm', () => {
+describe('a person in more than one organization', () => {
   const realFetch = globalThis.fetch
   const DEVICE: DeviceAuthorization = {
     device_code: 'dev_1',
@@ -214,9 +214,9 @@ describe('a person in more than one firm', () => {
 
   const deviceFlow = (clientId: string) => pollForTokens(clientId, DEVICE, { sleep: async () => {}, now: () => 0 })
 
-  test('headless, the CLI lists the firms and signs in to the one --org names', async () => {
+  test('headless, the CLI lists the organizations and signs in to the one --org names', async () => {
     await expect(loginSession(SETTINGS, { ...baseHooks, deviceFlow, isInteractive: false })).rejects.toThrow(
-      'Run `mage login --org <id>` with one of these firms:\n  org_example_law  ExampleLaw LLP\n  org_exampleco  ExampleCo',
+      'Run `mage login --org <id>` with one of these organizations:\n  org_example_law  ExampleLaw LLP\n  org_exampleco  ExampleCo',
     )
     expect(choices).toEqual([])
 
@@ -232,7 +232,7 @@ describe('a person in more than one firm', () => {
     expect(persisted).toHaveLength(1)
   })
 
-  test('at a terminal, the person picks a firm from the list WorkOS sent', async () => {
+  test('at a terminal, the person picks an organization from the list WorkOS sent', async () => {
     const offered: string[][] = []
 
     await loginSession(SETTINGS, {
@@ -249,10 +249,10 @@ describe('a person in more than one firm', () => {
     expect(choices).toEqual([{ pendingAuthenticationToken: 'pending_1', organizationId: 'org_example_law' }])
   })
 
-  test('an --org the person is not in is refused before any firm is chosen', async () => {
+  test('an --org the person is not in is refused before any organization is chosen', async () => {
     await expect(
       loginSession(SETTINGS, { ...baseHooks, deviceFlow, isInteractive: false, organizationId: 'org_other' }),
-    ).rejects.toThrow('You are not in a firm with the id org_other.')
+    ).rejects.toThrow('You are not in an organization with the id org_other.')
     expect(choices).toEqual([])
   })
 })

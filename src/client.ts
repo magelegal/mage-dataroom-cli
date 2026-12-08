@@ -20,6 +20,8 @@ export interface KeyContext {
   keyName: string
   email: string | null
   access: string[]
+  organizationId?: string | null
+  organizationName?: string | null
 }
 
 /** The result of making or removing a folder. */
@@ -217,10 +219,85 @@ export class ApiError extends Error {
     readonly status: number,
     readonly detail: string,
     readonly networkReason?: string,
+    readonly retryAfterSeconds?: number,
   ) {
     super(detail)
     this.name = 'ApiError'
   }
+}
+
+/** The most rows one query page returns; the server holds the same cap. */
+export const QUERY_MAX_LIMIT = 500
+
+/** The largest query body the server accepts, in bytes of UTF-8 JSON. */
+export const QUERY_MAX_BYTES = 262_144
+
+/** The most entries any one list in a query may hold; the server holds the same cap. */
+export const QUERY_MAX_LIST = 500
+
+function longestList(value: unknown): number {
+  if (typeof value !== 'object' || value === null) return 0
+  const children = Array.isArray(value) ? value : Object.values(value)
+  let longest = Array.isArray(value) ? value.length : 0
+  for (const child of children) longest = Math.max(longest, longestList(child))
+  return longest
+}
+
+export type QueryOperation = 'schema' | 'find' | 'aggregate' | 'count' | 'distinct' | 'read'
+
+/** One `/query` request. `filter`, `pipeline`, `projection` and `sort` are
+    Mongo documents, sent as written. */
+export interface QueryRequest {
+  operation: QueryOperation
+  deals: 'all' | string[]
+  collection?: string
+  filter?: Record<string, unknown>
+  pipeline?: unknown[]
+  projection?: Record<string, unknown>
+  sort?: Record<string, unknown>
+  field?: string
+  skip?: number
+  limit?: number
+}
+
+/** One page of query results. */
+export interface QueryPage {
+  items: Record<string, unknown>[]
+  total: number
+  hasMore: boolean
+}
+
+/** A field `query schema` describes, and how many rows have it filled. */
+export interface SchemaField {
+  name: string
+  type: string
+  description: string
+  filled: number
+  of: number
+}
+
+/** A path a `$search` on the collection may name, and the operators it takes. */
+export interface SchemaSearchPath {
+  path: string
+  operators: string[]
+  description: string
+}
+
+/** A collection `query schema` describes. One the key can't open has
+    `available: false` and says why in `unavailableReason`. */
+export interface SchemaCollection {
+  name: string
+  description: string
+  available: boolean
+  unavailableReason: string | null
+  fields: SchemaField[]
+  searchPaths?: SchemaSearchPath[]
+}
+
+export function tooManyQueries(retryAfterSeconds: number | undefined): string {
+  return retryAfterSeconds === undefined
+    ? 'Too many queries. Try again in a minute.'
+    : `Too many queries. Try again in ${retryAfterSeconds} second${retryAfterSeconds === 1 ? '' : 's'}.`
 }
 
 const NEVER_CONNECTED_CODES = new Set([
@@ -502,6 +579,38 @@ export class MageClient {
   revokeApiKey(keyId: string): Promise<void> {
     return this.request<void>('POST', `/api-keys/${keyId}/revoke`, { expectEmpty: true })
   }
+
+  async query(body: QueryRequest): Promise<QueryPage> {
+    if (body.limit !== undefined && !(Number.isInteger(body.limit) && body.limit >= 1 && body.limit <= QUERY_MAX_LIMIT)) {
+      throw new ApiError(422, `The limit must be a whole number from 1 to ${QUERY_MAX_LIMIT}.`)
+    }
+    if (body.skip !== undefined && !(Number.isInteger(body.skip) && body.skip >= 0)) {
+      throw new ApiError(422, 'The skip must be a whole number, 0 or more.')
+    }
+    const json = Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined))
+    const longest = longestList(json)
+    if (longest > QUERY_MAX_LIST) {
+      throw new ApiError(
+        422,
+        `A list in this query has ${longest} entries, and a list can hold at most ${QUERY_MAX_LIST}. Split it across several queries.`,
+      )
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(json), 'utf8')
+    if (bytes > QUERY_MAX_BYTES) {
+      throw new ApiError(
+        413,
+        `This query is ${Math.ceil(bytes / 1024)} KB, and a query can be at most ${QUERY_MAX_BYTES / 1024} KB. Split it across several queries.`,
+      )
+    }
+    try {
+      return await this.request<QueryPage>('POST', '/query', { json })
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 429) {
+        throw new ApiError(429, tooManyQueries(err.retryAfterSeconds), undefined, err.retryAfterSeconds)
+      }
+      throw err
+    }
+  }
 }
 
 /**
@@ -562,5 +671,13 @@ async function toApiError(res: Response): Promise<ApiError> {
     else if (hasMessage(data?.detail)) detail = data.detail.message
     else if (data?.detail != null) detail = JSON.stringify(data.detail)
   } catch {}
-  return new ApiError(res.status, detail)
+  return new ApiError(res.status, detail, undefined, retryAfterSeconds(res))
+}
+
+function retryAfterSeconds(res: Response): number | undefined {
+  const header = res.headers.get('retry-after')?.trim()
+  if (!header) return undefined
+  if (/^\d+$/.test(header)) return Number(header)
+  const at = Date.parse(header)
+  return Number.isNaN(at) ? undefined : Math.max(0, Math.ceil((at - Date.now()) / 1000))
 }

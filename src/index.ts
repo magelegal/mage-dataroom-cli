@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { Command } from 'commander'
-import { ApiError } from './client'
+import { ApiError, QUERY_MAX_LIMIT } from './client'
 import { downloadCommand } from './commands/dataroom/download'
 import { lsCommand } from './commands/dataroom/ls'
 import { loginCommand } from './commands/dataroom/login'
 import { logoutCommand } from './commands/dataroom/logout'
 import { mcpCommand } from './commands/dataroom/mcp'
 import { mkdirCommand } from './commands/dataroom/mkdir'
+import { queryCommand } from './commands/dataroom/query'
 import { requestsAddCommand, requestsCommand } from './commands/dataroom/requests'
 import { requestsRespondCommand } from './commands/dataroom/respond'
 import { rmCommand } from './commands/dataroom/rm'
@@ -88,7 +89,7 @@ program
   .option('--room <deal>', 'Use this deal (id or name) without prompting')
   .option('--with-key', 'Paste an API key at a hidden prompt (keeps it out of shell history)')
   .option('--no-browser', 'Print the approval URL instead of opening a browser')
-  .option('--org <id>', 'Sign in to this firm when you are in more than one')
+  .option('--org <id>', 'Sign in to this organization when you are in more than one. Other organizations stay signed in.')
   .description('Sign in via your browser (or store an API key) and choose a deal')
   .action((key, _opts, cmd) => {
     const opts = cmd.optsWithGlobals()
@@ -98,7 +99,8 @@ program
 program
   .command('logout')
   .helpGroup('Data room:')
-  .description('Sign out: revoke the CLI’s key where possible and clear this machine')
+  .option('--org <organization>', 'Sign out of one organization (id or name) and stay signed in to the others')
+  .description('Sign out: revoke the CLI’s keys where possible and clear this machine')
   .action((_opts, cmd) => run(() => logoutCommand(cmd.optsWithGlobals())))
 
 program
@@ -110,8 +112,9 @@ program
 program
   .command('use')
   .helpGroup('Data room:')
-  .argument('<deal>', 'Deal id or name to upload into')
-  .description('Switch which deal this machine uploads into')
+  .argument('[deal]', 'Deal id or name to upload into')
+  .option('--org <organization>', 'Switch to this organization (id or name) first. Without a deal, only switch')
+  .description('Switch which deal this machine uploads into, or which organization it works in')
   .action((room, _opts, cmd) => run(() => useCommand(room, cmd.optsWithGlobals())))
 
 program
@@ -169,6 +172,100 @@ program
   .description('Create an empty folder in the room')
   .action((folder, _opts, cmd) => run(() => mkdirCommand(folder, cmd.optsWithGlobals())))
 
+const query = program
+  .command('query')
+  .helpGroup('Data room:')
+  .description('Read your deals\' documents, how they relate, folders, requests and parties, without changing anything')
+  .addHelpText(
+    'after',
+    `
+Start with \`mage query schema\` to see each collection's fields. Filters match exact values, so use
+\`mage query distinct\` to learn a field's values first. To find the documents that use given words, start an
+aggregate on documents with a $search stage. JSON goes in single quotes, or pass - to read it from stdin.
+
+Examples:
+  mage query schema
+  mage query distinct documents detected_document_type
+  mage query find documents '{"detected_document_type": "stock_purchase_agreement"}' --limit 20
+  mage query count documents '{"detected_document_type": "convertible_note"}' --deals all
+  mage query aggregate documents '[{"$search": {"phrase": {"query": "change of control", "path": "text"}}}]'
+  mage query read '{"document_id": "<id>", "block": {"$gte": 40, "$lte": 60}}'
+  mage query aggregate documents - < pipeline.json
+  mage query find deals --deals all --orgs all
+`,
+  )
+
+function queryFlags(cmd: Command, { paged }: { paged: boolean }): Command {
+  cmd
+    .option('--deals <deals>', 'current (the deal from `mage use`), all, or deal ids separated by commas', 'current')
+    .option('--orgs <orgs>', 'current, or all to ask every organization you are signed in to', 'current')
+  if (!paged) return cmd
+  return cmd
+    .option('--limit <n>', `Rows per page, from 1 to ${QUERY_MAX_LIMIT}`)
+    .option('--skip <n>', 'Rows to skip, to get the next page')
+    .option('--all-pages', 'Keep asking until every row is in')
+}
+
+queryFlags(
+  query.command('schema').description('List each collection, its fields, what they mean and how often they are filled'),
+  { paged: false },
+).action((_opts, cmd) => run(() => queryCommand('schema', {}, cmd.optsWithGlobals())))
+
+queryFlags(
+  query
+    .command('find')
+    .argument('<collection>', 'documents, relationships, folders, requests, parties or deals')
+    .argument('[filter]', 'A JSON filter object, or - to read it from stdin')
+    .option('--sort <json>', 'A JSON sort object, like \'{"agreement_date": -1}\'')
+    .option('--projection <json>', 'A JSON projection, like \'{"name": 1}\'')
+    .description('List the rows that match a filter'),
+  { paged: true },
+).action((collection, filter, _opts, cmd) =>
+  run(() => queryCommand('find', { collection, json: filter }, cmd.optsWithGlobals())),
+)
+
+queryFlags(
+  query
+    .command('count')
+    .argument('<collection>', 'documents, relationships, folders, requests, parties or deals')
+    .argument('[filter]', 'A JSON filter object, or - to read it from stdin')
+    .description('Count the rows that match a filter'),
+  { paged: false },
+).action((collection, filter, _opts, cmd) =>
+  run(() => queryCommand('count', { collection, json: filter }, cmd.optsWithGlobals())),
+)
+
+queryFlags(
+  query
+    .command('distinct')
+    .argument('<collection>', 'documents, relationships, folders, requests, parties or deals')
+    .argument('<field>', 'The field whose values to list')
+    .argument('[filter]', 'A JSON filter object, or - to read it from stdin')
+    .description('List the values a field holds, with how many rows hold each'),
+  { paged: true },
+).action((collection, field, filter, _opts, cmd) =>
+  run(() => queryCommand('distinct', { collection, field, json: filter }, cmd.optsWithGlobals())),
+)
+
+queryFlags(
+  query
+    .command('aggregate')
+    .argument('<collection>', 'The collection the pipeline starts from')
+    .argument('[pipeline]', 'A JSON array of stages, or - to read it from stdin')
+    .description('Run an aggregation pipeline: find documents by their words with $search, join collections with $lookup, $graphLookup or $unionWith'),
+  { paged: true },
+).action((collection, pipeline, _opts, cmd) =>
+  run(() => queryCommand('aggregate', { collection, json: pipeline }, cmd.optsWithGlobals())),
+)
+
+queryFlags(
+  query
+    .command('read')
+    .argument('<filter>', 'A JSON filter that names document_id, or - to read it from stdin')
+    .description('Read documents\' text block by block: page, block, type and content. Needs a key that can download'),
+  { paged: true },
+).action((filter, _opts, cmd) => run(() => queryCommand('read', { json: filter }, cmd.optsWithGlobals())))
+
 program
   .command('mcp')
   .helpGroup('Data room:')
@@ -179,7 +276,7 @@ program
   .command('rm')
   .helpGroup('Data room:')
   .argument('<target>', 'Document name, folder/name, or id. Or a folder with --folder')
-  .option('-r, --folder', 'Delete a folder (its documents move to Unsorted)')
+  .option('-r, --folder', 'Delete a folder, only once it holds no documents')
   .option('-y, --yes', 'Skip the confirmation prompt')
   .description('Delete a document, or a folder with --folder')
   .action((target, _opts, cmd) => run(() => rmCommand(target, cmd.optsWithGlobals())))

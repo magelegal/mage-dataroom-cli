@@ -2,7 +2,7 @@ import { hostname } from 'node:os'
 import { chooseRoom, mintCliKey, NO_ROOMS_YET, roomSnapshot, useRoom, webAppUrl } from '../../binding'
 import type { Room } from '../../client'
 import { ApiError, MageClient } from '../../client'
-import { resolveSettings, updateConfig } from '../../config'
+import { currentOrganization, loadConfig, resolveSettings, storeOrganization, UNNAMED_ORGANIZATION } from '../../config'
 import { CliError } from '../../context'
 import * as output from '../../output'
 import { promptHidden } from '../../prompt'
@@ -55,6 +55,17 @@ async function reportRoom(client: MageClient, room: Room | null, rooms: Room[]):
   if (rooms.length > 1) output.info('  Switch deals any time with `mage use <deal>`.')
 }
 
+function reportOrganizations(): void {
+  const cfg = loadConfig()
+  const all = Object.values(cfg.organizations ?? {})
+  if (all.length < 2) return
+  const current = currentOrganization(cfg)
+  output.info(
+    `  This computer is signed in to ${all.length} organizations: ${all.map((o) => o.name).join(', ')}. ` +
+      `Commands use ${current?.org.name ?? 'the last one you signed in to'}.`,
+  )
+}
+
 async function keyLogin(key: string, baseUrl: string, opts: { json?: boolean; room?: string }): Promise<void> {
   const client = new MageClient(baseUrl, key)
   let ctx
@@ -69,14 +80,9 @@ async function keyLogin(key: string, baseUrl: string, opts: { json?: boolean; ro
     throw err
   }
 
-  updateConfig((cfg) => {
-    cfg.apiKey = key
-    cfg.baseUrl = baseUrl
-    delete cfg.apiKeyId
-    delete cfg.oauth
-    delete cfg.roomId
-    delete cfg.roomName
-  })
+  const organizationId = ctx.organizationId ?? UNNAMED_ORGANIZATION
+  const organization = ctx.organizationName ?? loadConfig().organizations?.[organizationId]?.name ?? organizationId
+  storeOrganization(baseUrl, organizationId, { name: organization, apiKey: key })
   const { room, rooms } = await pickRoom(client, opts)
 
   if (opts.json) {
@@ -84,6 +90,8 @@ async function keyLogin(key: string, baseUrl: string, opts: { json?: boolean; ro
       method: 'apiKey',
       keyName: ctx.keyName,
       email: ctx.email,
+      organizationId,
+      organization,
       roomId: room?.id ?? null,
       roomName: room?.name ?? null,
       rooms: rooms.length,
@@ -91,6 +99,7 @@ async function keyLogin(key: string, baseUrl: string, opts: { json?: boolean; ro
     return
   }
   output.success(`Logged in with the key "${ctx.keyName}"${ctx.email ? ` (${ctx.email})` : ''}.`)
+  reportOrganizations()
   await reportRoom(client, room, rooms)
 }
 
@@ -98,20 +107,27 @@ async function browserLogin(
   settings: ReturnType<typeof resolveSettings>,
   opts: { json?: boolean; room?: string; noBrowser?: boolean; org?: string },
 ): Promise<void> {
-  const session = await loginSession(settings, { noBrowser: opts.noBrowser, organizationId: opts.org })
+  const session = await loginSession(settings, {
+    noBrowser: opts.noBrowser,
+    organizationId: opts.org,
+    persist: () => {},
+  })
   const who = session.email ? ` as ${session.email}` : ''
   output.success(`Logged in${who}.`)
 
   const bearer = new MageClient(settings.baseUrl, { kind: 'bearer', token: session.accessToken })
-  const minted = await mintCliKey(bearer, settings.baseUrl)
+  const minted = await mintCliKey(bearer, settings.baseUrl, session)
   const client = new MageClient(settings.baseUrl, minted.key)
   const { room, rooms } = await pickRoom(client, opts)
 
   if (opts.json) {
+    const current = currentOrganization(loadConfig())
     output.printJson({
       method: 'oauth',
       email: session.email ?? null,
       keyName: minted.name,
+      organizationId: current?.id ?? null,
+      organization: current?.org.name ?? null,
       roomId: room?.id ?? null,
       roomName: room?.name ?? null,
       rooms: rooms.length,
@@ -119,6 +135,7 @@ async function browserLogin(
     return
   }
   output.info(`  The CLI made its own key ("CLI — ${hostname()}"). It works until revoked in Settings, API keys.`)
+  reportOrganizations()
   await reportRoom(client, room, rooms)
   if (room) {
     output.info('')

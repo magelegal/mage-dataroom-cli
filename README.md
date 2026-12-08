@@ -37,7 +37,7 @@ Your browser opens, you check that it shows the code in your terminal, and you p
 
 Over SSH (or with `--no-browser`) the CLI prints the approval URL instead of opening a browser. Visit it from any device, your phone included.
 
-If you are in more than one firm in Mage, the CLI lists them and asks which one this computer is for. Without a terminal to ask in, it prints the list and stops: run `mage login --org <id>` with the firm's id.
+If you are in more than one organization in Mage, the CLI lists them and asks which one to sign in to. Without a terminal to ask in, it prints the list and stops: run `mage login --org <id>` with the organization's id. Sign in to each organization you want: every `mage login` adds that organization and keeps the others, commands run in the one you signed in to last, and `mage query --orgs all` asks them all. Switch with `mage use --org <id or name>`, or pick a deal there in one step with `mage use <deal> --org <id or name>`. `mage logout` signs out of every organization; `mage logout --org <id or name>` signs out of one.
 
 Everything is stored at `~/.config/mage/config.json`, readable only by you (`0600`).
 
@@ -73,9 +73,9 @@ mage upload ./data-room
 | Command | Description |
 | --- | --- |
 | `mage login [key] [--room <deal>] [--no-browser] [--org <id>]` | Sign in via your browser (or store an API key) and choose a deal |
-| `mage logout` | Sign out: revoke the CLI's key where possible and clear this machine |
+| `mage logout [--org <organization>]` | Sign out: revoke the CLI's keys where possible and clear this machine, or sign out of one organization |
 | `mage rooms` | List the deals you can upload into |
-| `mage use <deal>` | Switch which deal this machine uploads into |
+| `mage use [deal] [--org <organization>]` | Switch which deal this machine uploads into, or which organization it works in |
 | `mage upload <paths…> [--to <folder>]` | Upload files or whole folders, mirroring their structure |
 | `mage ls [folder]` | List the data room's documents, grouped by folder |
 | `mage requests` | Show the Request List by section: each request's number, title and status |
@@ -84,6 +84,7 @@ mage upload ./data-room
 | `mage download [target] [dest]` | Download the data room, a folder, or one document, mirroring the folder structure |
 | `mage mkdir <folder>` | Create an empty folder |
 | `mage rm <target> [--folder] [--yes]` | Delete a document, or an empty folder with `--folder` |
+| `mage query schema\|find\|count\|distinct\|aggregate\|read …` | Ask about your deals' documents, how they relate, folders, requests and parties, search their words and read their text. Reads only |
 | `mage version` | Print the CLI version |
 
 Global flags: `--json` (machine-readable output on stdout) and `--api-url <url>`.
@@ -160,6 +161,59 @@ mage rm "old.pdf" --yes             # skip the confirmation prompt
 
 `rm` asks for confirmation interactively. In a non-interactive shell (an agent or CI), pass `--yes` to proceed.
 
+### Query
+
+`mage query` reads what Mage knows about your deals with the same reads as MongoDB: `find`, `count`, `distinct` and `aggregate`. `read` returns a document's text. It only reads, and it shows only what you can see in Mage. The collections:
+
+| Collection | One row per |
+| --- | --- |
+| `documents` | document: its type, title, parties, dates, signing status, index number and folder |
+| `relationships` | relationship between two documents: `document_id`, the document it relates to (`parent_document_id`), and the `relationship`: amends, supplements, replaces or refers to |
+| `folders` | data room folder |
+| `requests` | item on the Request List |
+| `parties` | party Mage identified in the deal |
+| `deals` | deal in scope: its id, name and when it was created |
+
+```bash
+# What can I ask about? Each collection's fields, what they mean, how many rows have them
+mage query schema
+
+# Filters match exact values, so learn a field's values first
+mage query distinct documents detected_document_type
+
+# Every stock purchase agreement, newest first
+mage query find documents '{"detected_document_type": "stock_purchase_agreement"}' --sort '{"agreement_date": -1}'
+
+# Each convertible note and how many documents amend it, across every deal
+mage query aggregate documents --deals all '[
+  {"$match": {"detected_document_type": "convertible_note"}},
+  {"$lookup": {"from": "relationships", "localField": "_id", "foreignField": "parent_document_id", "as": "amendments"}},
+  {"$project": {"name": 1, "agreement_date": 1, "amendments": {"$size": "$amendments"}}}
+]'
+
+# The documents that use a phrase, best match first
+mage query aggregate documents '[
+  {"$search": {"phrase": {"query": "change of control", "path": "text"}}},
+  {"$project": {"name": 1, "rank": 1}}
+]'
+
+# The text of two documents, block by block (page, block, type, content)
+mage query read '{"document_id": {"$in": ["<id>", "<id>"]}}'
+
+# Blocks 40 to 60 of one document
+mage query read '{"document_id": "<id>", "block": {"$gte": 40, "$lte": 60}}'
+```
+
+- **Scope.** A query covers the deal chosen with `mage use`. `--deals all` covers every deal you can open in the organization, and `--deals <id>,<id>` names them. `--orgs all` asks every organization you are signed in to, each with its own key, and adds `organization` to each row. Every row carries `project_id`, its deal; join the `deals` collection to name it.
+- **Joins.** `aggregate` joins collections with `$lookup`, `$graphLookup` (a whole chain of amendments) and `$unionWith`, and groups with `$group` and `$facet`. Join with `localField` and `foreignField`: a `$lookup` that matches with `let` and `$expr` reads the whole other collection for every row, and on a large room it runs past the time limit. A `$lookup` inside another `$lookup`'s pipeline is refused, so joins go one level deep; `$graphLookup` follows a chain. Expressions can compare, count and do arithmetic on numbers and dates; operators that build new text or lists, such as `$concat`, `$map` and `$reduce`, are refused. Writes, server JavaScript and regular expressions are refused too, and every refusal says what is allowed.
+- **Search.** To find the documents that use given words, start an `aggregate` on `documents` with a `$search` stage, written as in Atlas Search. `mage query schema` lists the paths a search can name and the operators each takes; the path `text` is each document's words. The hits are `documents` rows, best first, each with its `rank` (1 is the best). Count them with a `$count` stage after `$search`.
+- **Highlights.** Add `"highlight": {"path": "text"}` to the `$search` to get, on each hit, up to three passages that hold the words. It needs a key that can download, and each document it highlights lands on the deal's activity like opening it.
+- **Pages.** `find`, `distinct`, `aggregate` and `read` return up to `--limit` rows (at most 500) from `--skip`. `--all-pages` keeps asking until every row is in.
+- **Output.** A padded table, or the rows as JSON with `--json`. Pass `-` instead of the JSON to read it from stdin.
+- **Text.** `read` needs a key that can download, and each document it reads lands on the deal's activity like opening it. Its filter names `document_id`, up to 20 documents at a time, and can narrow to a range of blocks or pages.
+
+A query that runs too long asks you to narrow its `$match`. Too many queries at once and the CLI says when to try again.
+
 ## Using it with an AI agent
 
 Getting every document into a data room is the slowest part of running diligence. Hand your agent a key and a deal, and it does the gathering: it pulls the documents from wherever they live (your accounting system, your drive, your inbox) and uploads each one into the right folder.
@@ -187,7 +241,7 @@ The same key drives the whole data room: `mage ls --json` to read the current st
 }
 ```
 
-Tools: `list_documents`, `upload_documents` (files or whole directories), `create_folder`, `download_document` (needs a key that can download), `list_requests`, `create_request`, and `respond_to_request` (files, documents already in the data room, text, or a mix). Deletion is deliberately not exposed: an agent fills, organizes, and reads a data room; removing deal documents stays a human decision. An agent also can't upload from, or download into, a hidden folder (`~/.ssh`, a `.env` file) or the CLI's settings folder, and a folder it uploads goes without its hidden files; `mage upload` typed by a person is unchanged.
+Tools: `list_documents`, `upload_documents` (files or whole directories), `create_folder`, `download_document` (needs a key that can download), `list_requests`, `create_request`, `respond_to_request` (files, documents already in the data room, text, or a mix), and `query_schema` and `query` (the reads of `mage query`, `$search` and `read` included, a page at a time with `total`, `hasMore` and `skip`). Deletion is deliberately not exposed: an agent fills, organizes, and reads a data room; removing deal documents stays a human decision. An agent also can't upload from, or download into, a hidden folder (`~/.ssh`, a `.env` file) or the CLI's settings folder, and a folder it uploads goes without its hidden files; `mage upload` typed by a person is unchanged.
 
 ## What a key can and cannot do
 

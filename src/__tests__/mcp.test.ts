@@ -84,7 +84,11 @@ test('tools/list tells the client which data room tools only read', async () => 
     'respond_to_request',
     'create_folder',
     'download_document',
+    'query_schema',
+    'query',
   ])
+  expect(hints.query_schema).toEqual({ readOnlyHint: true })
+  expect(hints.query).toEqual({ readOnlyHint: true })
   expect(hints.create_request).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false })
   expect(hints.respond_to_request).toEqual({ readOnlyHint: false, destructiveHint: false, openWorldHint: true })
 })
@@ -263,6 +267,112 @@ test('list_documents summarizes rows and filters by folder', async () => {
   expect(scoped.count).toBe(1)
   expect(scoped.documents[0]!.id).toBe('doc-1')
   expect(scoped.documents[0]!.indexNumber).toBe('1.1')
+})
+
+test('an agent reads the schema, then pages through a query, and gets a refusal back as text it can act on', async () => {
+  const sent: Record<string, unknown>[] = []
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    expect(String(url)).toBe('https://api.example.com/api/v1/query')
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+    sent.push(body)
+    if (body.operation === 'schema') {
+      return Response.json({
+        items: [{ name: 'documents', description: 'One row per document', available: true, unavailableReason: null, fields: [] }],
+        total: 1,
+        hasMore: false,
+      })
+    }
+    if (JSON.stringify(body.filter).includes('$regex')) {
+      return Response.json({ detail: 'Regular expressions are not allowed. Filter on exact values; distinct lists them.' }, { status: 422 })
+    }
+    return Response.json({ items: [{ _id: 'doc-3', project_id: 'room-1', name: 'Bylaws' }], total: 3, hasMore: false })
+  }) as typeof fetch
+  try {
+    const srv = server(
+      buildTools({}, async () => stubContext(), () => ({ client: new MageClient('https://api.example.com', 'mk_test'), roomId: 'room-1' })),
+    )
+    const call = async (name: string, args: Record<string, unknown>) =>
+      (await roundTrip(srv, { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } }))!.result as {
+        content: { text: string }[]
+        isError?: boolean
+      }
+
+    const schema = await call('query_schema', { deals: 'all' })
+    expect(JSON.parse(schema.content[0]!.text).collections[0].name).toBe('documents')
+
+    const page = await call('query', { operation: 'find', collection: 'documents', filter: { name: 'Bylaws' }, skip: 2, limit: 2 })
+    expect(JSON.parse(page.content[0]!.text)).toEqual({
+      total: 3,
+      hasMore: false,
+      skip: 2,
+      items: [{ _id: 'doc-3', project_id: 'room-1', name: 'Bylaws' }],
+    })
+    expect(sent[1]).toEqual({
+      operation: 'find',
+      deals: ['room-1'],
+      collection: 'documents',
+      filter: { name: 'Bylaws' },
+      skip: 2,
+      limit: 2,
+    })
+
+    const refused = await call('query', { operation: 'find', collection: 'documents', filter: { name: { $regex: 'By' } } })
+    expect(refused.isError).toBe(true)
+    expect(refused.content[0]!.text).toBe('Regular expressions are not allowed. Filter on exact values; distinct lists them.')
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+})
+
+test('an agent searches with $search, reads a hit in full, and gets back a refusal when its key cannot read text', async () => {
+  const sent: Record<string, unknown>[] = []
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+    sent.push(body)
+    if (body.operation === 'aggregate') {
+      return Response.json({ items: [{ _id: 'doc-7', name: 'Convertible Note', rank: 1 }], total: 1, hasMore: false })
+    }
+    if ((body.filter as { document_id?: string }).document_id === 'doc-8') {
+      return Response.json({ detail: 'This key can view documents but not read their text.' }, { status: 403 })
+    }
+    return Response.json({
+      items: [{ _id: 'doc-7#12', document_id: 'doc-7', project_id: 'room-1', page: 3, block: 12, type: 'text', content: 'Upon a Change of Control, the Notes convert.' }],
+      total: 1,
+      hasMore: false,
+    })
+  }) as typeof fetch
+  try {
+    const srv = server(
+      buildTools({}, async () => stubContext(), () => ({ client: new MageClient('https://api.example.com', 'mk_test'), roomId: 'room-1' })),
+    )
+    const call = async (name: string, args: Record<string, unknown>) =>
+      (await roundTrip(srv, { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } }))!.result as {
+        content: { text: string }[]
+        isError?: boolean
+      }
+
+    const pipeline = [{ $search: { phrase: { query: 'change of control', path: 'text' } } }, { $project: { name: 1, rank: 1 } }]
+    const hits = await call('query', { operation: 'aggregate', collection: 'documents', pipeline })
+    expect(JSON.parse(hits.content[0]!.text).items).toEqual([{ _id: 'doc-7', name: 'Convertible Note', rank: 1 }])
+    expect(sent[0]).toEqual({ operation: 'aggregate', deals: ['room-1'], collection: 'documents', pipeline, skip: 0 })
+
+    const read = await call('query', { operation: 'read', filter: { document_id: 'doc-7', block: { $gte: 10, $lte: 14 } } })
+    expect(JSON.parse(read.content[0]!.text).items[0].content).toBe('Upon a Change of Control, the Notes convert.')
+    expect(sent[1]).toEqual({ operation: 'read', deals: ['room-1'], filter: { document_id: 'doc-7', block: { $gte: 10, $lte: 14 } }, skip: 0 })
+
+    const refused = await call('query', { operation: 'read', filter: { document_id: 'doc-8' } })
+    expect(refused.isError).toBe(true)
+    expect(refused.content[0]!.text).toBe('This key can view documents but not read their text.')
+
+    const renamed = await call('query', { operation: 'passages', filter: { document_id: 'doc-7' } })
+    expect(renamed.isError).toBe(true)
+    expect(renamed.content[0]!.text).toBe('`operation` must be one of find, count, distinct, aggregate, read. For the fields, call query_schema.')
+    expect(sent).toHaveLength(3)
+  } finally {
+    globalThis.fetch = previousFetch
+  }
 })
 
 test('create_folder normalizes the path and requires one', async () => {

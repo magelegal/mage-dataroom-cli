@@ -29,9 +29,23 @@ afterEach(() => {
   process.env = { ...envBackup }
 })
 
-test('save then load round-trips the stored config', () => {
-  saveConfig({ apiKey: 'k1', roomId: 'r1', roomName: 'Room', baseUrl: 'https://x' })
-  expect(loadConfig()).toMatchObject({ apiKey: 'k1', roomId: 'r1', roomName: 'Room' })
+test('a single-key file from an earlier version loads as one organization and is rewritten per organization', () => {
+  saveConfig({})
+  writeFileSync(
+    configPath(),
+    JSON.stringify({ apiKey: 'k1', apiKeyId: 'key_1', roomId: 'r1', roomName: 'Seed Round', baseUrl: 'https://x' }),
+  )
+
+  const s = resolveSettings()
+  expect(s).toMatchObject({ apiKey: 'k1', apiKeyId: 'key_1', roomId: 'r1', roomName: 'Seed Round', baseUrl: 'https://x' })
+  expect(s.organizations).toEqual([{ id: 'default', name: 'default', apiKey: 'k1', roomId: 'r1', roomName: 'Seed Round' }])
+
+  updateConfig(() => {})
+  expect(JSON.parse(readFileSync(configPath(), 'utf8'))).toEqual({
+    baseUrl: 'https://x',
+    organizations: { default: { name: 'default', apiKey: 'k1', apiKeyId: 'key_1', roomId: 'r1', roomName: 'Seed Round' } },
+    currentOrganization: 'default',
+  })
 })
 
 test('the environment overrides the file for the API key', () => {
@@ -69,7 +83,7 @@ const OAUTH: StoredOAuth = {
 
 test('oauth session + apiKeyId round-trip and resolve from the file', () => {
   saveConfig({ apiKey: 'k1', apiKeyId: 'key_1', oauth: OAUTH })
-  expect(loadConfig().oauth).toEqual(OAUTH)
+  expect(loadConfig().organizations?.default?.oauth).toEqual(OAUTH)
   const s = resolveSettings()
   expect(s.apiKeyId).toBe('key_1')
   expect(s.oauth).toEqual(OAUTH)
@@ -98,11 +112,15 @@ test('the env key wins and withholds the file apiKeyId (it belongs to the file k
 test('updateConfig deletes fields atomically and keeps the file parseable + 0600', () => {
   saveConfig({ apiKey: 'k', apiKeyId: 'key_1', oauth: OAUTH, baseUrl: 'https://x' })
   updateConfig((cfg) => {
-    delete cfg.oauth
-    delete cfg.apiKeyId
+    delete cfg.organizations?.default?.oauth
+    delete cfg.organizations?.default?.apiKeyId
   })
   const raw = readFileSync(configPath(), 'utf8')
-  expect(JSON.parse(raw)).toEqual({ apiKey: 'k', baseUrl: 'https://x' })
+  expect(JSON.parse(raw)).toEqual({
+    baseUrl: 'https://x',
+    organizations: { default: { name: 'default', apiKey: 'k' } },
+    currentOrganization: 'default',
+  })
   expect(statSync(configPath()).mode & 0o777).toBe(0o600)
 })
 
@@ -121,5 +139,5 @@ test('a corrupt config file reads as empty and the next save repairs it', () => 
   expect(loadConfig()).toEqual({})
   expect(resolveSettings().baseUrl).toBe(DEFAULT_BASE_URL)
   saveConfig({ apiKey: 'k2' })
-  expect(loadConfig()).toEqual({ apiKey: 'k2' })
+  expect(resolveSettings().apiKey).toBe('k2')
 })

@@ -1,6 +1,7 @@
-import { chooseRoom, roomSnapshot, useRoom } from '../../binding'
+import { chooseRoom, requireOrganization, roomSnapshot, useRoom } from '../../binding'
+import type { Room } from '../../client'
 import { MageClient } from '../../client'
-import { resolveSettings } from '../../config'
+import { loadConfig, resolveSettings, updateConfig } from '../../config'
 import { CliError, SIGN_IN_AGAIN } from '../../context'
 import * as output from '../../output'
 
@@ -13,8 +14,46 @@ export function keyClient(opts: { apiUrl?: string }): { client: MageClient; room
   return { client: new MageClient(settings.baseUrl, settings.apiKey), roomId: settings.roomId }
 }
 
-/** Point this machine's uploads at another of your deals. */
-export async function useCommand(selector: string, opts: { apiUrl?: string; json?: boolean }): Promise<void> {
+async function useOrganization(
+  selector: string | undefined,
+  organization: string,
+  opts: { apiUrl?: string; json?: boolean },
+): Promise<void> {
+  const { id, org } = requireOrganization(loadConfig(), organization)
+  const client = new MageClient(resolveSettings(opts).baseUrl, org.apiKey)
+  const room: Room | undefined = selector ? await chooseRoom(await client.listRooms(), selector) : undefined
+  updateConfig((cfg) => {
+    cfg.currentOrganization = id
+    const stored = cfg.organizations?.[id]
+    if (stored && room) {
+      stored.roomId = room.id
+      stored.roomName = room.name
+    }
+  })
+  const roomId = room?.id ?? org.roomId
+  const roomName = room?.name ?? org.roomName
+
+  if (opts.json) {
+    output.printJson({ organizationId: id, organization: org.name, roomId: roomId ?? null, roomName: roomName ?? null })
+    return
+  }
+  if (room) output.success(`Now using "${room.name}" in ${org.name}. ${roomSnapshot(await client.listDocuments(room.id))}.`)
+  else if (roomName) output.success(`Now using ${org.name}, on the deal "${roomName}".`)
+  else output.success(`Now using ${org.name}. Choose a deal there with \`mage use <deal>\`.`)
+  if (process.env.MAGE_API_KEY?.trim()) output.warn('MAGE_API_KEY is set, so commands still use that key.')
+}
+
+/**
+ * Point this machine at another of your deals. With `--org`, switch to that
+ * organization first (and, with no deal named, only switch).
+ */
+export async function useCommand(
+  selector: string | undefined,
+  opts: { apiUrl?: string; json?: boolean; org?: string },
+): Promise<void> {
+  if (opts.org) return useOrganization(selector, opts.org, opts)
+  if (!selector) throw new CliError('Name a deal, as `mage rooms` lists them, or an organization with --org.')
+
   const { client, roomId } = keyClient(opts)
   const room = await chooseRoom(await client.listRooms(), selector)
   if (room.id === roomId) {

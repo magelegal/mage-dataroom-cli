@@ -53,7 +53,7 @@ function firmChoiceFrom(err: OAuthError): FirmChoiceRequired {
     return typeof id === 'string' ? [{ id, name: typeof name === 'string' ? name : id }] : []
   })
   if (typeof token !== 'string' || firms.length === 0) {
-    throw new CliError('Sign-in failed (organization_selection_required without a firm list).')
+    throw new CliError('Sign-in failed (organization_selection_required without an organization list).')
   }
   return new FirmChoiceRequired(token, firms)
 }

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { ApiError, fetchAuthConfig, finishFirmChoice } from './client'
-import type { ResolvedSettings, StoredOAuth } from './config'
-import { loadConfig, updateConfig } from './config'
+import type { MageConfig, ResolvedSettings, StoredOAuth } from './config'
+import { currentOrganization, loadConfig, updateConfig } from './config'
 import { CliError } from './context'
 import * as output from './output'
 import { promptSelect } from './prompt'
@@ -38,23 +38,23 @@ function firmLines(firms: Firm[]): string {
 
 async function chooseFirmAtPrompt(firms: Firm[]): Promise<string> {
   output.printEvenInJsonMode(
-    `\nYou are in more than one firm in Mage. Which firm is this computer for?\n` +
+    `\nYou are in more than one organization in Mage. Which one do you want to sign in to?\n` +
       firms.map((f, i) => `  ${i + 1}. ${f.name}`).join('\n') +
       '\n',
   )
-  const n = await promptSelect('Firm', firms.length)
+  const n = await promptSelect('Organization', firms.length)
   return firms[n - 1]!.id
 }
 
 async function pickFirm(firms: Firm[], hooks: SessionHooks): Promise<string> {
   if (hooks.organizationId) {
     if (firms.some((f) => f.id === hooks.organizationId)) return hooks.organizationId
-    throw new CliError(`You are not in a firm with the id ${hooks.organizationId}. Use one of these:\n${firmLines(firms)}`)
+    throw new CliError(`You are not in an organization with the id ${hooks.organizationId}. Use one of these:\n${firmLines(firms)}`)
   }
   const interactive = hooks.isInteractive ?? Boolean(process.stdin.isTTY)
   if (interactive) return (hooks.chooseFirm ?? chooseFirmAtPrompt)(firms)
   throw new CliError(
-    `You are in more than one firm in Mage. Run \`mage login --org <id>\` with one of these firms:\n${firmLines(firms)}`,
+    `You are in more than one organization in Mage. Run \`mage login --org <id>\` with one of these organizations:\n${firmLines(firms)}`,
   )
 }
 
@@ -62,16 +62,29 @@ async function deviceFlowInOneFirm(
   settings: ResolvedSettings,
   clientId: string,
   hooks: SessionHooks,
-): Promise<TokenGrant> {
+): Promise<{ grant: TokenGrant; firm?: Firm }> {
   try {
-    return hooks.deviceFlow
+    const grant = hooks.deviceFlow
       ? await hooks.deviceFlow(clientId)
       : await runInteractiveDeviceFlow(clientId, { noBrowser: hooks.noBrowser })
+    return { grant }
   } catch (err) {
     if (!(err instanceof FirmChoiceRequired)) throw err
     const organizationId = await pickFirm(err.firms, hooks)
-    return (hooks.finishFirmChoice ?? finishFirmChoice)(settings.baseUrl, err.pendingToken, organizationId)
+    const grant = await (hooks.finishFirmChoice ?? finishFirmChoice)(settings.baseUrl, err.pendingToken, organizationId)
+    return { grant, firm: err.firms.find((f) => f.id === organizationId) }
   }
+}
+
+function persistToCurrentOrganization(oauth: StoredOAuth): void {
+  updateConfig((cfg) => {
+    const current = currentOrganization(cfg)
+    if (current) current.org.oauth = oauth
+  })
+}
+
+function currentOrganizationSession(): MageConfig {
+  return { oauth: currentOrganization(loadConfig())?.org.oauth }
 }
 
 function persistGrant(clientId: string, grant: TokenGrant, hooks: SessionHooks): StoredOAuth {
@@ -81,9 +94,26 @@ function persistGrant(clientId: string, grant: TokenGrant, hooks: SessionHooks):
     clientId,
     email: grant.user?.email,
   }
-  const persist = hooks.persist ?? ((o: StoredOAuth) => updateConfig((cfg) => (cfg.oauth = o)))
-  persist(oauth)
+  ;(hooks.persist ?? persistToCurrentOrganization)(oauth)
   return oauth
+}
+
+function organizationIdIn(accessToken: string): string | undefined {
+  const payload = accessToken.split('.')[1]
+  if (!payload) return undefined
+  try {
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { org_id?: unknown }
+    return typeof claims.org_id === 'string' && claims.org_id ? claims.org_id : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** A fresh sign-in, and the organization it is for: the one the person picked
+    when they are in several, else the one the session names. */
+export interface SignedInSession extends StoredOAuth {
+  organizationId?: string
+  organizationName?: string
 }
 
 /**
@@ -164,10 +194,15 @@ async function runInteractiveDeviceFlow(clientId: string, opts: { noBrowser?: bo
  * calls this unconditionally — logging in should always mean a fresh approval,
  * never silently reusing whoever was cached.
  */
-export async function loginSession(settings: ResolvedSettings, hooks: SessionHooks = {}): Promise<StoredOAuth> {
+export async function loginSession(settings: ResolvedSettings, hooks: SessionHooks = {}): Promise<SignedInSession> {
   const clientId = await resolveClientId(settings, hooks)
-  const grant = await deviceFlowInOneFirm(settings, clientId, hooks)
-  return persistGrant(clientId, grant, hooks)
+  const { grant, firm } = await deviceFlowInOneFirm(settings, clientId, hooks)
+  const oauth = persistGrant(clientId, grant, hooks)
+  return {
+    ...oauth,
+    organizationId: firm?.id ?? organizationIdIn(oauth.accessToken),
+    organizationName: firm?.name,
+  }
 }
 
 /**
@@ -177,7 +212,7 @@ export async function loginSession(settings: ResolvedSettings, hooks: SessionHoo
  */
 export async function getSession(settings: ResolvedSettings, hooks: SessionHooks = {}): Promise<StoredOAuth> {
   const now = hooks.now ?? Date.now
-  const stored = (hooks.load ?? loadConfig)().oauth
+  const stored = (hooks.load ?? currentOrganizationSession)().oauth
 
   if (stored) {
     const exp = decodeJwtExp(stored.accessToken)

@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { chooseRoom, mintCliKey } from '../binding'
 import type { Room } from '../client'
 import { MageClient } from '../client'
-import { loadConfig, saveConfig } from '../config'
+import { currentOrganization, loadConfig, saveConfig } from '../config'
+import type { SignedInSession } from '../session'
 
 function room(overrides: Partial<Room>): Room {
   return { id: 'room_a', name: 'Seed Round', documentCount: 3, ...overrides }
@@ -60,25 +61,43 @@ afterEach(() => {
 
 const bearer = () => new MageClient('https://api.example.com', { kind: 'bearer', token: 'jwt' })
 
-test('mintCliKey makes a key, retires the CLI-made key it replaces, and forgets the old deal', async () => {
+const SESSION: SignedInSession = {
+  accessToken: 'at',
+  refreshToken: 'rt',
+  clientId: 'c1',
+  organizationId: 'org_exampleco',
+  organizationName: 'ExampleCo',
+}
+
+test('mintCliKey makes a key, retires the CLI-made key an earlier version stored, and forgets the old deal', async () => {
   saveConfig({ apiKey: 'mk_live_old', apiKeyId: 'key_old', roomId: 'room_old', baseUrl: 'https://api.example.com' })
 
-  const minted = await mintCliKey(bearer(), 'https://api.example.com')
+  const minted = await mintCliKey(bearer(), 'https://api.example.com', SESSION)
 
   expect(minted.key).toBe('mk_live_new')
   expect(requests[0]!.url).toBe('https://api.example.com/api/v1/api-keys')
   expect(JSON.parse(requests[0]!.body!)).toMatchObject({ access: ['download', 'organize'] })
-  expect(requests[1]!.url).toBe('https://api.example.com/api/v1/api-keys/key_old/revoke')
+  expect(requests.slice(1).map((r) => r.url)).toEqual([
+    'https://api.example.com/api/v1/cli/context',
+    'https://api.example.com/api/v1/api-keys/key_old/revoke',
+  ])
   const cfg = loadConfig()
-  expect(cfg).toMatchObject({ apiKey: 'mk_live_new', apiKeyId: 'key_new' })
-  expect(cfg.roomId).toBeUndefined()
+  expect(cfg.currentOrganization).toBe('org_exampleco')
+  expect(cfg.organizations).toEqual({
+    org_exampleco: {
+      name: 'ExampleCo',
+      apiKey: 'mk_live_new',
+      apiKeyId: 'key_new',
+      oauth: { accessToken: 'at', refreshToken: 'rt', clientId: 'c1' },
+    },
+  })
 })
 
 test('mintCliKey never revokes a hand-made key, nor one made on another server, and survives a failed revoke', async () => {
   saveConfig({ apiKey: 'mk_live_manual', baseUrl: 'https://api.example.com' })
-  await mintCliKey(bearer(), 'https://api.example.com')
+  await mintCliKey(bearer(), 'https://api.example.com', SESSION)
   saveConfig({ apiKey: 'mk_live_old', apiKeyId: 'key_old', baseUrl: 'https://old.example.com' })
-  await mintCliKey(bearer(), 'https://api.example.com')
+  await mintCliKey(bearer(), 'https://api.example.com', SESSION)
   expect(requests.some((r) => r.url.includes('/revoke'))).toBe(false)
 
   saveConfig({ apiKey: 'mk_live_cli', apiKeyId: 'key_x', baseUrl: 'https://api.example.com' })
@@ -86,6 +105,6 @@ test('mintCliKey never revokes a hand-made key, nor one made on another server, 
     if (String(url).endsWith('/revoke')) return new Response('{"detail":"API key not found"}', { status: 404 })
     return mintResponse()
   }) as typeof fetch
-  await mintCliKey(bearer(), 'https://api.example.com')
-  expect(loadConfig().apiKey).toBe('mk_live_new')
+  await mintCliKey(bearer(), 'https://api.example.com', SESSION)
+  expect(currentOrganization(loadConfig())?.org.apiKey).toBe('mk_live_new')
 })

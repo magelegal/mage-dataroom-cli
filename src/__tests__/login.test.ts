@@ -134,6 +134,45 @@ test('signing in to a second organization keeps the first, and commands then run
   ])
 })
 
+test('browser login asks for a key that can import from connected sources, and signs in without it where the server refuses that', async () => {
+  process.env.MAGE_OAUTH_CLIENT_ID = 'client_test'
+  projects = []
+  const jwt = `h.${Buffer.from(JSON.stringify({ exp: 9_999_999_999 })).toString('base64url')}.s`
+  const asked: string[][] = []
+  globalThis.fetch = (async (url: unknown, init: unknown) => {
+    const u = String(url)
+    if (u.endsWith('/authorize/device')) {
+      return Response.json({ device_code: 'dev', user_code: 'CODE', verification_uri: 'https://auth.example.com/device', expires_in: 60, interval: 0 })
+    }
+    if (u.endsWith('/user_management/authenticate')) {
+      return Response.json({ access_token: jwt, refresh_token: 'rt', user: { email: 'founder@example.com' } })
+    }
+    if (u.endsWith('/api/v1/api-keys')) {
+      const { access, idempotencyKey } = JSON.parse(String((init as RequestInit).body)) as {
+        access: string[]
+        idempotencyKey?: string
+      }
+      if (!idempotencyKey) {
+        return Response.json({ detail: [{ type: 'missing', loc: ['body', 'idempotencyKey'] }] }, { status: 422 })
+      }
+      asked.push(access)
+      if (access.includes('import')) {
+        return Response.json({ detail: "API keys can't import from connected sources yet." }, { status: 403 })
+      }
+      return Response.json({ id: 'key_new', name: 'CLI — host', keyPrefix: 'mk_live_ab', key: 'mk_live_new' }, { status: 201 })
+    }
+    return keyedApi(url, init)
+  }) as typeof fetch
+
+  await loginCommand(undefined, { apiUrl: 'https://api.example.com', json: true, noBrowser: true })
+
+  expect(asked).toEqual([
+    ['download', 'organize', 'import'],
+    ['download', 'organize'],
+  ])
+  expect(resolveSettings()).toMatchObject({ apiKey: 'mk_live_new', apiKeyId: 'key_new' })
+}, 10_000)
+
 test('browser login makes the CLI its own key and, with no deals, stores it and creates nothing', async () => {
   process.env.MAGE_OAUTH_CLIENT_ID = 'client_test'
   projects = []
@@ -220,7 +259,7 @@ test('a pasted key and a browser login for the same organization share its one e
   ])
 }, 10_000)
 
-test('`mage use --org` switches organization and can pick a deal there; an unknown organization lists the stored ones', async () => {
+test('`mage use --org` switches organization and can pick a deal there, bare `mage use` names the deal in use and its id, and an unknown organization lists the stored ones', async () => {
   saveConfig({
     baseUrl: 'https://api.example.com',
     currentOrganization: 'org_exampleco',
@@ -243,6 +282,19 @@ test('`mage use --org` switches organization and can pick a deal there; an unkno
 
   await useCommand(undefined, { apiUrl: 'https://api.example.com', json: true, org: 'org_exampleco' })
   expect(resolveSettings()).toMatchObject({ organizationName: 'ExampleCo', apiKey: 'mk_live_a', roomId: 'room_1' })
+
+  const shown: string[] = []
+  const realWrite = process.stdout.write.bind(process.stdout)
+  process.stdout.write = ((chunk: string) => {
+    shown.push(String(chunk))
+    return true
+  }) as typeof process.stdout.write
+  try {
+    await useCommand(undefined, { apiUrl: 'https://api.example.com', json: true })
+  } finally {
+    process.stdout.write = realWrite
+  }
+  expect(JSON.parse(shown.join(''))).toEqual({ roomId: 'room_1', roomName: 'Seed Round' })
 
   await expect(useCommand('Seed Round', { json: true, org: 'ExampleFund' })).rejects.toThrow(
     'This computer isn\'t signed in to an organization called "ExampleFund". It is signed in to:\n  org_exampleco  ExampleCo\n  org_examplelaw  ExampleLaw LLP',

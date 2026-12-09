@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import type { MintedApiKey, Room } from './client'
-import { MageClient } from './client'
+import { ApiError, MageClient } from './client'
 import type { MageConfig, StoredOrganization } from './config'
 import {
   currentOrganization,
@@ -47,6 +47,15 @@ export async function chooseRoom(rooms: Room[], selector: string | undefined): P
   return rooms[picked - 1]!
 }
 
+async function mintAskingForImport(bearer: MageClient, name: string): Promise<MintedApiKey> {
+  try {
+    return await bearer.mintApiKey(name, ['download', 'organize', 'import'], randomUUID())
+  } catch (err) {
+    if (!(err instanceof ApiError) || err.status !== 403) throw err
+    return bearer.mintApiKey(name, ['download', 'organize'], randomUUID())
+  }
+}
+
 /**
  * Make the CLI's own key with the signed-in session and store it under its
  * organization (as the server names it, else as the session does), keeping
@@ -59,7 +68,7 @@ export async function mintCliKey(
   session: SignedInSession,
 ): Promise<MintedApiKey> {
   const previous = loadConfig()
-  const minted = await bearer.mintApiKey(`CLI — ${hostname()}`, randomUUID())
+  const minted = await mintAskingForImport(bearer, `CLI — ${hostname()}`)
   const named = await new MageClient(baseUrl, minted.key).getContext().catch(() => null)
   const id = named?.organizationId ?? session.organizationId ?? UNNAMED_ORGANIZATION
   const name = named?.organizationName ?? session.organizationName ?? previous.organizations?.[id]?.name ?? id

@@ -76,7 +76,7 @@ test('mintCliKey makes a key, retires the CLI-made key an earlier version stored
 
   expect(minted.key).toBe('mk_live_new')
   expect(requests[0]!.url).toBe('https://api.example.com/api/v1/api-keys')
-  expect(JSON.parse(requests[0]!.body!)).toMatchObject({ access: ['download', 'organize'] })
+  expect(JSON.parse(requests[0]!.body!)).toMatchObject({ access: ['download', 'organize', 'import'] })
   expect(requests.slice(1).map((r) => r.url)).toEqual([
     'https://api.example.com/api/v1/cli/context',
     'https://api.example.com/api/v1/api-keys/key_old/revoke',

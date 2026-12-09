@@ -12,4 +12,7 @@ export default defineConfig({
   sourcemap: false,
   dts: false,
   define: { __VERSION__: JSON.stringify(version) },
+  noExternal: ['commander', 'picocolors'],
+  removeNodeProtocol: false,
+  banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
 })

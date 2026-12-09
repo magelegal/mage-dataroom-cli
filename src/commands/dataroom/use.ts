@@ -2,7 +2,7 @@ import { chooseRoom, requireOrganization, roomSnapshot, useRoom } from '../../bi
 import type { Room } from '../../client'
 import { MageClient } from '../../client'
 import { loadConfig, resolveSettings, updateConfig } from '../../config'
-import { CliError, SIGN_IN_AGAIN } from '../../context'
+import { CHOOSE_A_ROOM, CliError, SIGN_IN_AGAIN } from '../../context'
 import * as output from '../../output'
 
 /** A client on this machine's API key, or a clear "log in first". */
@@ -43,8 +43,20 @@ async function useOrganization(
   if (process.env.MAGE_API_KEY?.trim()) output.warn('MAGE_API_KEY is set, so commands still use that key.')
 }
 
+function showCurrentRoom(opts: { apiUrl?: string; json?: boolean }): void {
+  const settings = resolveSettings(opts)
+  if (!settings.roomId) throw new CliError(CHOOSE_A_ROOM)
+  if (opts.json) {
+    output.printJson({ roomId: settings.roomId, roomName: settings.roomName ?? null })
+    return
+  }
+  const named = settings.roomName ? `"${settings.roomName}"` : 'the deal'
+  output.info(`Using ${named}, id ${settings.roomId}.`)
+}
+
 /**
- * Point this machine at another of your deals. With `--org`, switch to that
+ * Point this machine at another of your deals. With no deal named, show the
+ * one in use and its id. With `--org`, switch to that
  * organization first (and, with no deal named, only switch).
  */
 export async function useCommand(
@@ -52,7 +64,7 @@ export async function useCommand(
   opts: { apiUrl?: string; json?: boolean; org?: string },
 ): Promise<void> {
   if (opts.org) return useOrganization(selector, opts.org, opts)
-  if (!selector) throw new CliError('Name a deal, as `mage rooms` lists them, or an organization with --org.')
+  if (!selector) return showCurrentRoom(opts)
 
   const { client, roomId } = keyClient(opts)
   const room = await chooseRoom(await client.listRooms(), selector)

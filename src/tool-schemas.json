@@ -1,0 +1,428 @@
+{
+  "list_rooms": {
+    "title": "List rooms",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "skip": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many to pass over, for the next page. Starts at 0."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "How many to return, at most 100."
+        }
+      }
+    }
+  },
+  "list_documents": {
+    "title": "List a room's documents",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        },
+        "folder": {
+          "type": "string",
+          "description": "Only documents in this folder and beneath it."
+        },
+        "skip": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many to pass over, for the next page. Starts at 0."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "How many to return, at most 100."
+        }
+      },
+      "required": [
+        "room"
+      ]
+    }
+  },
+  "create_folder": {
+    "title": "Create a folder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        },
+        "folderPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The folder, such as Corporate/Charters."
+        }
+      },
+      "required": [
+        "room",
+        "folderPath"
+      ]
+    }
+  },
+  "get_download_url": {
+    "title": "Get a download link",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "document_id": {
+          "type": "string",
+          "description": "The document's id, as list_documents returns it."
+        }
+      },
+      "required": [
+        "document_id"
+      ]
+    }
+  },
+  "list_requests": {
+    "title": "List requests",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        },
+        "skip": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many to pass over, for the next page. Starts at 0."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "How many to return, at most 100."
+        }
+      },
+      "required": [
+        "room"
+      ]
+    }
+  },
+  "create_request": {
+    "title": "Create a request",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The request's title."
+        },
+        "description": {
+          "type": "string",
+          "description": "What the request asks for, in a sentence. Leave out to use the title."
+        },
+        "category": {
+          "type": "string",
+          "description": "The category to file it under."
+        }
+      },
+      "required": [
+        "room",
+        "title"
+      ]
+    }
+  },
+  "respond_to_request": {
+    "title": "Answer a request",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        },
+        "request": {
+          "type": "string",
+          "description": "The request's id, as list_requests returns it."
+        },
+        "documents": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "maxItems": 500,
+          "description": "Ids of documents in the room to link, as list_documents returns them."
+        },
+        "text": {
+          "type": "string",
+          "description": "The written response."
+        },
+        "received": {
+          "type": "boolean",
+          "description": "With text: the response answers the request, so mark it Received."
+        }
+      },
+      "required": [
+        "room",
+        "request"
+      ]
+    }
+  },
+  "search_source": {
+    "title": "Search a connected source",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": [
+            "box",
+            "dropbox",
+            "google_drive",
+            "onedrive",
+            "sharepoint"
+          ],
+          "description": "Where the files live. sharepoint and onedrive are Microsoft; google_drive is Google Drive."
+        },
+        "query": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "description": "Words in the folder or file name."
+        },
+        "kinds": {
+          "type": "string",
+          "enum": [
+            "all",
+            "folders",
+            "files"
+          ],
+          "description": "Only folders, only files, or both (the default)."
+        },
+        "cursor": {
+          "type": "string",
+          "description": "The cursor from the previous page, for the next one."
+        }
+      },
+      "required": [
+        "provider",
+        "query"
+      ]
+    }
+  },
+  "browse_source": {
+    "title": "Browse a connected source",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": [
+            "box",
+            "dropbox",
+            "google_drive",
+            "onedrive",
+            "sharepoint"
+          ],
+          "description": "Where the files live. sharepoint and onedrive are Microsoft; google_drive is Google Drive."
+        },
+        "folder_id": {
+          "type": "string",
+          "description": "The folder's id, from search_source or an earlier browse_source."
+        }
+      },
+      "required": [
+        "provider"
+      ]
+    }
+  },
+  "connect_source": {
+    "title": "Connect a source",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": [
+            "box",
+            "dropbox",
+            "google_drive",
+            "onedrive",
+            "sharepoint"
+          ],
+          "description": "Where the files live. sharepoint and onedrive are Microsoft; google_drive is Google Drive."
+        }
+      },
+      "required": [
+        "provider"
+      ]
+    }
+  },
+  "import_folders": {
+    "title": "Import folders",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "box",
+            "dropbox",
+            "google_drive",
+            "onedrive",
+            "sharepoint"
+          ],
+          "description": "Where the files live. sharepoint and onedrive are Microsoft; google_drive is Google Drive."
+        },
+        "folders": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "properties": {
+              "folder_id": {
+                "type": "string",
+                "description": "The folder's id, from search_source or browse_source."
+              },
+              "folder_path": {
+                "type": "string",
+                "description": "The folder's path, as search_source or browse_source shows it. With it, the folder arrives in the room under its own name; without it, only what is inside it arrives."
+              },
+              "folder_name": {
+                "type": "string",
+                "description": "The folder's name."
+              },
+              "include_subfolders": {
+                "type": "boolean",
+                "description": "Also copy its subfolders (the default)."
+              }
+            },
+            "required": [
+              "folder_id"
+            ]
+          }
+        },
+        "into": {
+          "type": "string",
+          "description": "Folder in the room to put them in, such as Financials/2025. Missing folders are made. Leave out for the top of the room."
+        }
+      },
+      "required": [
+        "room",
+        "provider",
+        "folders"
+      ]
+    }
+  },
+  "import_files": {
+    "title": "Import files",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "box",
+            "dropbox",
+            "google_drive",
+            "onedrive",
+            "sharepoint"
+          ],
+          "description": "Where the files live. sharepoint and onedrive are Microsoft; google_drive is Google Drive."
+        },
+        "files": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "items": {
+            "type": "object",
+            "properties": {
+              "file_id": {
+                "type": "string",
+                "description": "The file's id, from search_source or browse_source."
+              },
+              "name": {
+                "type": "string",
+                "description": "The file's name, used to name it if it can't be fetched."
+              }
+            },
+            "required": [
+              "file_id"
+            ]
+          }
+        },
+        "into": {
+          "type": "string",
+          "description": "Folder in the room to put them in, such as Financials/2025. Missing folders are made. Leave out for the top of the room."
+        }
+      },
+      "required": [
+        "room",
+        "provider",
+        "files"
+      ]
+    }
+  },
+  "list_imports": {
+    "title": "List imports",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        }
+      },
+      "required": [
+        "room"
+      ]
+    }
+  },
+  "get_import": {
+    "title": "Check an import",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "import_id": {
+          "type": "string",
+          "description": "The import's id, from import_folders, import_files or list_imports."
+        }
+      },
+      "required": [
+        "import_id"
+      ]
+    }
+  },
+  "query": {
+    "title": "Query rooms",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "sql": {
+          "type": "string",
+          "description": "One SELECT statement in DuckDB SQL, version 2.0, over the tables above."
+        }
+      },
+      "required": [
+        "sql"
+      ]
+    }
+  }
+}

@@ -43,6 +43,9 @@ export interface DocumentUrl {
   filename: string
 }
 
+/** What a key may do beyond viewing, as `POST /api-keys` names it. */
+export type KeyAccess = 'download' | 'organize' | 'import'
+
 /** The create response: the ONLY time the raw `key` is ever returned. */
 export interface MintedApiKey {
   id: string
@@ -226,72 +229,20 @@ export class ApiError extends Error {
   }
 }
 
-/** The most rows one query page returns; the server holds the same cap. */
-export const QUERY_MAX_LIMIT = 500
-
 /** The largest query body the server accepts, in bytes of UTF-8 JSON. */
 export const QUERY_MAX_BYTES = 262_144
 
-/** The most entries any one list in a query may hold; the server holds the same cap. */
-export const QUERY_MAX_LIST = 500
-
-function longestList(value: unknown): number {
-  if (typeof value !== 'object' || value === null) return 0
-  const children = Array.isArray(value) ? value : Object.values(value)
-  let longest = Array.isArray(value) ? value.length : 0
-  for (const child of children) longest = Math.max(longest, longestList(child))
-  return longest
-}
-
-export type QueryOperation = 'schema' | 'find' | 'aggregate' | 'count' | 'distinct' | 'read'
-
-/** One `/query` request. `filter`, `pipeline`, `projection` and `sort` are
-    Mongo documents, sent as written. */
-export interface QueryRequest {
-  operation: QueryOperation
-  deals: 'all' | string[]
-  collection?: string
-  filter?: Record<string, unknown>
-  pipeline?: unknown[]
-  projection?: Record<string, unknown>
-  sort?: Record<string, unknown>
-  field?: string
-  skip?: number
-  limit?: number
-}
-
-/** One page of query results. */
-export interface QueryPage {
-  items: Record<string, unknown>[]
-  total: number
-  hasMore: boolean
-}
-
-/** A field `query schema` describes, and how many rows have it filled. */
-export interface SchemaField {
-  name: string
-  type: string
-  description: string
-  filled: number
-  of: number
-}
-
-/** A path a `$search` on the collection may name, and the operators it takes. */
-export interface SchemaSearchPath {
-  path: string
-  operators: string[]
-  description: string
-}
-
-/** A collection `query schema` describes. One the key can't open has
-    `available: false` and says why in `unavailableReason`. */
-export interface SchemaCollection {
-  name: string
-  description: string
-  available: boolean
-  unavailableReason: string | null
-  fields: SchemaField[]
-  searchPaths?: SchemaSearchPath[]
+/** The answer to one SQL statement: a note when rows were cut or the SQL's own
+    LIMIT was reached, its columns, its rows in column order, whether rows past the server's cap were cut, how
+    many rows the statement produced after its own LIMIT (null when the server
+    did not count them), and how many rows the answer holds. */
+export interface QueryAnswer {
+  note: string | null
+  columns: string[]
+  rows: unknown[][]
+  truncated: boolean
+  totalRows: number | null
+  shown: number
 }
 
 export function tooManyQueries(retryAfterSeconds: number | undefined): string {
@@ -570,40 +521,25 @@ export class MageClient {
     }
   }
 
-  mintApiKey(name: string, idempotencyKey: string): Promise<MintedApiKey> {
-    return this.request<MintedApiKey>('POST', '/api-keys', {
-      json: { name, access: ['download', 'organize'], idempotencyKey },
-    })
+  mintApiKey(name: string, access: KeyAccess[], idempotencyKey: string): Promise<MintedApiKey> {
+    return this.request<MintedApiKey>('POST', '/api-keys', { json: { name, access, idempotencyKey } })
   }
 
   revokeApiKey(keyId: string): Promise<void> {
     return this.request<void>('POST', `/api-keys/${keyId}/revoke`, { expectEmpty: true })
   }
 
-  async query(body: QueryRequest): Promise<QueryPage> {
-    if (body.limit !== undefined && !(Number.isInteger(body.limit) && body.limit >= 1 && body.limit <= QUERY_MAX_LIMIT)) {
-      throw new ApiError(422, `The limit must be a whole number from 1 to ${QUERY_MAX_LIMIT}.`)
-    }
-    if (body.skip !== undefined && !(Number.isInteger(body.skip) && body.skip >= 0)) {
-      throw new ApiError(422, 'The skip must be a whole number, 0 or more.')
-    }
-    const json = Object.fromEntries(Object.entries(body).filter(([, v]) => v !== undefined))
-    const longest = longestList(json)
-    if (longest > QUERY_MAX_LIST) {
-      throw new ApiError(
-        422,
-        `A list in this query has ${longest} entries, and a list can hold at most ${QUERY_MAX_LIST}. Split it across several queries.`,
-      )
-    }
+  async query(sql: string): Promise<QueryAnswer> {
+    const json = { sql }
     const bytes = Buffer.byteLength(JSON.stringify(json), 'utf8')
     if (bytes > QUERY_MAX_BYTES) {
       throw new ApiError(
         413,
-        `This query is ${Math.ceil(bytes / 1024)} KB, and a query can be at most ${QUERY_MAX_BYTES / 1024} KB. Split it across several queries.`,
+        `This query is ${Math.ceil(bytes / 1024)} KB, and a query can be at most ${QUERY_MAX_BYTES / 1024} KB. Shorten it.`,
       )
     }
     try {
-      return await this.request<QueryPage>('POST', '/query', { json })
+      return await this.request<QueryAnswer>('POST', '/query', { json })
     } catch (err) {
       if (err instanceof ApiError && err.status === 429) {
         throw new ApiError(429, tooManyQueries(err.retryAfterSeconds), undefined, err.retryAfterSeconds)
@@ -611,6 +547,182 @@ export class MageClient {
       throw err
     }
   }
+
+  roomsPage(page: Page): Promise<RoutePage> {
+    return this.request('GET', withQuery('/projects', { ...page }))
+  }
+
+  documentsPage(roomId: string, page: Page & { folder?: string }): Promise<RoutePage> {
+    const { folder, ...rest } = page
+    return this.request(
+      'GET',
+      withQuery(`/projects/${segment(roomId)}/documents`, { exclude_shortcuts: 'true', ...rest, folder_path: folder }),
+    )
+  }
+
+  requestsPage(roomId: string, page: Page): Promise<RoutePage> {
+    return this.request(
+      'GET',
+      withQuery(`/projects/${segment(roomId)}/document-requests`, { sort_by: 'created_at', sort_order: 'asc', ...page }),
+    )
+  }
+
+  addRequest(roomId: string, item: { title: string; description: string; category: string | null }): Promise<RouteRow> {
+    return this.request('POST', `/projects/${segment(roomId)}/document-requests`, {
+      json: { ...item, practiceGroup: 'corporate', requestedByName: '', requestDirection: 'internal', requestedFrom: '' },
+    })
+  }
+
+  linkDocumentsToRequest(roomId: string, requestId: string, documentIds: string[]): Promise<RouteRow> {
+    return this.request('POST', `/projects/${segment(roomId)}/document-requests/${segment(requestId)}/fulfill`, {
+      json: { addDocumentIds: documentIds, partial: false },
+    })
+  }
+
+  writeRequestResponse(roomId: string, requestId: string, text: string, received: boolean): Promise<RouteRow> {
+    return this.request('PUT', `/projects/${segment(roomId)}/document-requests/${segment(requestId)}/status`, {
+      json: { responseText: text, ...(received ? { status: 'received' } : {}) },
+    })
+  }
+
+  searchSource(provider: string, search: { query: string; kinds?: string; cursor?: string }): Promise<SourceSearch> {
+    return this.request(
+      'GET',
+      withQuery(`/data-room/search-by-slug/${segment(provider)}`, {
+        q: search.query,
+        kinds: search.kinds || 'all',
+        cursor: search.cursor,
+      }),
+    )
+  }
+
+  browseSource(provider: string, folderId?: string): Promise<SourceFolder> {
+    return this.request('GET', withQuery(`/data-room/browse-by-slug/${segment(provider)}`, { folder_id: folderId }))
+  }
+
+  connectSource(provider: string): Promise<{ url: string }> {
+    return this.request('POST', '/data-room/me/connections/authorize', { json: { providerSlug: provider } })
+  }
+
+  importFolder(provider: string, folder: FolderImport): Promise<ImportStarted> {
+    return this.request('POST', `/data-room/import-by-slug/${segment(provider)}/folder`, { json: folder })
+  }
+
+  importFiles(provider: string, files: FilesImport): Promise<ImportStarted> {
+    return this.request('POST', `/data-room/import-by-slug/${segment(provider)}/files`, { json: files })
+  }
+
+  listImports(roomId: string): Promise<ImportRuns> {
+    return this.request('GET', withQuery('/data-room/imports', { project_id: roomId }))
+  }
+
+  getImport(importId: string): Promise<ImportStatus> {
+    return this.request('GET', `/data-room/import/status/${segment(importId)}`)
+  }
+}
+
+/** One page of a list route: `skip` rows passed over, at most `limit` returned. */
+export interface Page {
+  skip?: number
+  limit?: number
+}
+
+/** A row as a route answers it, every field it sends. */
+export type RouteRow = Record<string, unknown>
+
+/** A list route's page, as it answers it. */
+export type RoutePage = Record<string, unknown>
+
+/** A folder or file in a connected source. */
+export interface SourceEntry {
+  id: string
+  name: string
+  path: string
+  selectable?: boolean
+  itemCount?: number | null
+  size?: number
+}
+
+/** A page of matches from `search-by-slug`. */
+export interface SourceSearch {
+  hits: { kind: 'folder' | 'file'; folder?: SourceEntry | null; file?: SourceEntry | null }[]
+  nextCursor: string | null
+}
+
+/** What one folder of a connected source holds, from `browse-by-slug`. */
+export interface SourceFolder {
+  folders: SourceEntry[]
+  files: SourceEntry[]
+  path: string
+  parentId: string | null
+}
+
+export interface FolderImport {
+  projectId: string
+  folderId: string
+  includeSubfolders: boolean
+  folderPath: string | null
+  folderName: string | null
+  destinationFolderPath: string | null
+}
+
+export interface FilesImport {
+  projectId: string
+  fileIds: string[]
+  fileNames: Record<string, string> | null
+  destinationFolderPath: string | null
+}
+
+/** An import the server started: its id, and how many files it found. */
+export interface ImportStarted {
+  workflowId: string
+  fileCount: number
+  message: string
+}
+
+/** One import into a room, as the room keeps it on record. */
+export interface ImportRun {
+  workflowId: string
+  importType?: string | null
+  firstStartedAt?: string | null
+  endedAt?: string | null
+  status?: 'completed' | 'failed' | 'canceled' | null
+  totalFiles?: number | null
+  syncedFiles?: number | null
+  failedFiles?: number | null
+  skippedFiles?: number | null
+  errorMessage?: string | null
+}
+
+export interface ImportRuns {
+  items: ImportRun[]
+  total: number
+  hasMore: boolean
+}
+
+/** One import's progress or result, with each file that did not come in. */
+export interface ImportStatus {
+  workflowId: string
+  status: 'running' | 'completed' | 'failed'
+  totalFiles: number
+  syncedFiles: number
+  skippedFiles: number
+  failedFiles: number
+  errorMessage?: string | null
+  failures: { fileName: string; reason: string }[]
+}
+
+function segment(id: string): string {
+  return encodeURIComponent(id)
+}
+
+function withQuery(path: string, params: Record<string, string | number | undefined>): string {
+  const query = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== '') query.set(key, String(value))
+  }
+  const text = query.toString()
+  return text ? `${path}?${text}` : path
 }
 
 /**

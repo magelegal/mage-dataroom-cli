@@ -37,7 +37,7 @@ Your browser opens, you check that it shows the code in your terminal, and you p
 
 Over SSH (or with `--no-browser`) the CLI prints the approval URL instead of opening a browser. Visit it from any device, your phone included.
 
-If you are in more than one organization in Mage, the CLI lists them and asks which one to sign in to. Without a terminal to ask in, it prints the list and stops: run `mage login --org <id>` with the organization's id. Sign in to each organization you want: every `mage login` adds that organization and keeps the others, commands run in the one you signed in to last, and `mage query --orgs all` asks them all. Switch with `mage use --org <id or name>`, or pick a deal there in one step with `mage use <deal> --org <id or name>`. `mage logout` signs out of every organization; `mage logout --org <id or name>` signs out of one.
+If you are in more than one organization in Mage, the CLI lists them and asks which one to sign in to. Without a terminal to ask in, it prints the list and stops: run `mage login --org <id>` with the organization's id. Sign in to each organization you want: every `mage login` adds that organization and keeps the others, and commands run in the one you signed in to last. Switch with `mage use --org <id or name>`, or pick a deal there in one step with `mage use <deal> --org <id or name>`. `mage logout` signs out of every organization; `mage logout --org <id or name>` signs out of one.
 
 Everything is stored at `~/.config/mage/config.json`, readable only by you (`0600`).
 
@@ -84,7 +84,10 @@ mage upload ./data-room
 | `mage download [target] [dest]` | Download the data room, a folder, or one document, mirroring the folder structure |
 | `mage mkdir <folder>` | Create an empty folder |
 | `mage rm <target> [--folder] [--yes]` | Delete a document, or an empty folder with `--folder` |
-| `mage query schema\|find\|count\|distinct\|aggregate\|read …` | Ask about your deals' documents, how they relate, folders, requests and parties, search their words and read their text. Reads only |
+| `mage query "<sql>"` | Ask your rooms one SQL question: their documents, how they relate, folders, requests and parties, and the documents' words. Reads only |
+| `mage sources search\|browse\|connect <provider> …` | Find folders and files in your connected SharePoint, OneDrive, Google Drive, Dropbox or Box, or get the link that connects one |
+| `mage import folders\|files <provider> <ids…> [--to <folder>]` | Copy folders or files from a connected account into the deal. Mage fetches them itself |
+| `mage imports [import id]` | List the deal's recent imports, or show one: how many came in, and each file that did not |
 | `mage version` | Print the CLI version |
 
 Global flags: `--json` (machine-readable output on stdout) and `--api-url <url>`.
@@ -163,56 +166,61 @@ mage rm "old.pdf" --yes             # skip the confirmation prompt
 
 ### Query
 
-`mage query` reads what Mage knows about your deals with the same reads as MongoDB: `find`, `count`, `distinct` and `aggregate`. `read` returns a document's text. It only reads, and it shows only what you can see in Mage. The collections:
+`mage query` answers one SQL `SELECT` statement over every room your key can open in its organization. It only reads, and it shows only what you can see in Mage. The tables:
 
-| Collection | One row per |
+| Table | One row per |
 | --- | --- |
+| `rooms` | room: its id, name and when it was created |
 | `documents` | document: its type, title, parties, dates, signing status, index number and folder |
-| `relationships` | relationship between two documents: `document_id`, the document it relates to (`parent_document_id`), and the `relationship`: amends, supplements, replaces or refers to |
-| `folders` | data room folder |
+| `folders` | data room folder, keyed by `path` |
+| `document_relationships` | link between two documents: `document_id` amends, supplements, replaces or refers to `parent_document_id` |
 | `requests` | item on the Request List |
-| `parties` | party Mage identified in the deal |
-| `deals` | deal in scope: its id, name and when it was created |
+| `parties` | party Mage identified in the room |
+
+Every row has `room_id`, its room's id. `DESCRIBE <table>` lists a table's columns, their types and what each holds.
 
 ```bash
-# What can I ask about? Each collection's fields, what they mean, how many rows have them
-mage query schema
+# Every room you can open
+mage query "SELECT id, name FROM rooms"
 
-# Filters match exact values, so learn a field's values first
-mage query distinct documents detected_document_type
+# The kinds of document in one room, most common first
+mage query "SELECT detected_document_type, count(*) AS n FROM documents WHERE room_id = '<id>' GROUP BY ALL ORDER BY n DESC"
 
-# Every stock purchase agreement, newest first
-mage query find documents '{"detected_document_type": "stock_purchase_agreement"}' --sort '{"agreement_date": -1}'
-
-# Each convertible note and how many documents amend it, across every deal
-mage query aggregate documents --deals all '[
-  {"$match": {"detected_document_type": "convertible_note"}},
-  {"$lookup": {"from": "relationships", "localField": "_id", "foreignField": "parent_document_id", "as": "amendments"}},
-  {"$project": {"name": 1, "agreement_date": 1, "amendments": {"$size": "$amendments"}}}
-]'
+# Each convertible note and how many documents amend it, in every room
+mage query "SELECT d.name, count(r.id) AS amendments FROM documents d
+  LEFT JOIN document_relationships r ON r.parent_document_id = d.id AND r.relationship = 'amends'
+  WHERE d.detected_document_type = 'convertible_note' GROUP BY d.name"
 
 # The documents that use a phrase, best match first
-mage query aggregate documents '[
-  {"$search": {"phrase": {"query": "change of control", "path": "text"}}},
-  {"$project": {"name": 1, "rank": 1}}
-]'
+mage query "SELECT d.name, s.rank FROM search('change of control') s JOIN documents d ON d.id = s.document_id ORDER BY s.rank"
 
-# The text of two documents, block by block (page, block, type, content)
-mage query read '{"document_id": {"$in": ["<id>", "<id>"]}}'
+# The text of one document, block by block
+mage query "SELECT page, content FROM text('<document id>') ORDER BY block"
 
-# Blocks 40 to 60 of one document
-mage query read '{"document_id": "<id>", "block": {"$gte": 40, "$lte": 60}}'
+# A longer question from a file
+mage query - < question.sql
 ```
 
-- **Scope.** A query covers the deal chosen with `mage use`. `--deals all` covers every deal you can open in the organization, and `--deals <id>,<id>` names them. `--orgs all` asks every organization you are signed in to, each with its own key, and adds `organization` to each row. Every row carries `project_id`, its deal; join the `deals` collection to name it.
-- **Joins.** `aggregate` joins collections with `$lookup`, `$graphLookup` (a whole chain of amendments) and `$unionWith`, and groups with `$group` and `$facet`. Join with `localField` and `foreignField`: a `$lookup` that matches with `let` and `$expr` reads the whole other collection for every row, and on a large room it runs past the time limit. A `$lookup` inside another `$lookup`'s pipeline is refused, so joins go one level deep; `$graphLookup` follows a chain. Expressions can compare, count and do arithmetic on numbers and dates; operators that build new text or lists, such as `$concat`, `$map` and `$reduce`, are refused. Writes, server JavaScript and regular expressions are refused too, and every refusal says what is allowed.
-- **Search.** To find the documents that use given words, start an `aggregate` on `documents` with a `$search` stage, written as in Atlas Search. `mage query schema` lists the paths a search can name and the operators each takes; the path `text` is each document's words. The hits are `documents` rows, best first, each with its `rank` (1 is the best). Count them with a `$count` stage after `$search`.
-- **Highlights.** Add `"highlight": {"path": "text"}` to the `$search` to get, on each hit, up to three passages that hold the words. It needs a key that can download, and each document it highlights lands on the deal's activity like opening it.
-- **Pages.** `find`, `distinct`, `aggregate` and `read` return up to `--limit` rows (at most 500) from `--skip`. `--all-pages` keeps asking until every row is in.
-- **Output.** A padded table, or the rows as JSON with `--json`. Pass `-` instead of the JSON to read it from stdin.
-- **Text.** `read` needs a key that can download, and each document it reads lands on the deal's activity like opening it. Its filter names `document_id`, up to 20 documents at a time, and can narrow to a range of blocks or pages.
+- **Rooms.** A question reads every room you can open. To ask about fewer, add `WHERE room_id = '<id>'` or `room_id IN ('<id>', ...)` to that table, written `d.room_id` when the query joins. A table joined `ON` its `room_id = d.room_id` takes `d`'s rooms, and so does `document_relationships` joined `ON r.document_id = d.id` or `r.parent_document_id = d.id`. A `search()` narrows only by its own `s.room_id`. `mage use` with no deal named shows the current room's id, and `SELECT id, name FROM rooms WHERE name ILIKE '%seed%'` finds one by name.
+- **Size.** Start with `SELECT * FROM tables` and `SELECT * FROM columns`: they say how many rows you have and how wide each column is. A question loads only the columns it names, up to 64 MB; `SELECT *` across many rooms is refused with how much it would load. A `search()` returns at most 5,000 matches, and a `search()` used only for its `room_id` counts at any size, even inside a subquery, `WITH` or `UNION`: one `count(*)`, or one count per room with `SELECT s.room_id, count(*) FROM search('<words>') s GROUP BY s.room_id`. To tally a clause across every room with no list, first read the highlights of `search('governed "laws of"')` to find which places appear, then count each phrase in its own `search()`, like `search('"laws of the State of Delaware" governed')`, and join the counts with `UNION ALL`. To find a clause across many rooms, search its defined term or operative words and read the few matching documents with `text()`, rather than batching rooms to see every highlight. A highlight is a fragment of at most 300 characters: read the whole clause with `text('<document id>')` before quoting it.
+- **Search.** `search('<words>')` returns the documents that use every word, with `document_id`, `room_id`, `rank` (1 is the best), `highlight`, the passages that hold them, and `why_no_highlight`. Words in double quotes must stand together and in that order: `search('"laws of the State of Delaware" governed')` finds the phrase and the word. Search for a clause's own words, never its heading: headings match few documents. The 100 best matches of each distinct search string in a question are highlighted; highlights need a key that can download, and each document highlighted lands on the room's activity like opening it.
+- **Text.** `text('<document id>', ...)` returns documents' text block by block: `page`, `block`, `type` and `content`. One question reads at most 20 documents and 20,000 blocks with it; a `WHERE` on the blocks' `content` (`LIKE` or `ILIKE`), `type`, `page` or `block` in the same `SELECT` counts only the blocks it keeps. It needs a key that can download, and each document it reads lands on the room's activity like opening it.
+- **Output.** A padded table, or `{note, columns, rows, truncated, totalRows, shown}` as JSON with `--json`. An answer holds at most 500 rows or 40 KB; a longer one is cut at a whole row and ends with a note saying how many rows it shows and that it is not the whole answer. An answer that reaches the SQL's own `LIMIT` ends with a note that more rows may exist. `totalRows` counts the rows the SQL produced after its own `LIMIT`, not how many exist in the rooms: count before you give a total, or page with `ORDER BY`, `LIMIT` and `OFFSET`.
 
-A query that runs too long asks you to narrow its `$match`. Too many queries at once and the CLI says when to try again.
+A question that is refused says what would be accepted. Too many questions at once and the CLI says when to try again.
+
+### Import from SharePoint, OneDrive, Google Drive, Dropbox or Box
+
+Mage copies the files straight from the account, so nothing is downloaded to this machine. The provider is one of `sharepoint`, `onedrive`, `google_drive`, `dropbox` or `box`.
+
+```bash
+mage sources connect sharepoint                       # once: open the link it prints and approve
+mage sources search sharepoint "Diligence"            # each match with its id
+mage sources browse sharepoint <folder id>            # what is inside a folder
+mage import folders sharepoint <folder id> --to "Diligence"
+mage imports                                          # the deal's recent imports
+mage imports <import id>                              # how many came in, and each file that did not
+```
 
 ## Using it with an AI agent
 
@@ -241,11 +249,37 @@ The same key drives the whole data room: `mage ls --json` to read the current st
 }
 ```
 
-Tools: `list_documents`, `upload_documents` (files or whole directories), `create_folder`, `download_document` (needs a key that can download), `list_requests`, `create_request`, `respond_to_request` (files, documents already in the data room, text, or a mix), and `query_schema` and `query` (the reads of `mage query`, `$search` and `read` included, a page at a time with `total`, `hasMore` and `skip`). Deletion is deliberately not exposed: an agent fills, organizes, and reads a data room; removing deal documents stays a human decision. An agent also can't upload from, or download into, a hidden folder (`~/.ssh`, a `.env` file) or the CLI's settings folder, and a folder it uploads goes without its hidden files; `mage upload` typed by a person is unchanged.
+Tools:
+
+- **The room:** `list_rooms`, `list_documents`, `create_folder`, `get_download_url`, `list_requests`, `create_request`, `respond_to_request`.
+- **Connected accounts:** `search_source`, `browse_source`, `connect_source`, `import_folders`, `import_files`, `list_imports`, `get_import`.
+- **This machine's files:** `upload_documents` (files or whole directories) and `download_document` (needs a key that can download).
+- **Reads:** `query`, one SQL `SELECT` over every room the key can open, as `mage query` asks it. It takes only `sql`, so it names its rooms in its own `WHERE`, never from `MAGE_ROOM_ID`.
+
+Each tool takes the same inputs as the same tool on Mage's remote MCP server, so a prompt or script works against either. Every room tool takes an optional `room`, a room's id from `list_rooms`; leave it out for the deal chosen with `mage use` or `MAGE_ROOM_ID`. `respond_to_request` links documents by id (from `list_documents`, or the ids `upload_documents` returns) or writes a response, one of the two per call; it no longer uploads files or finds documents by name. Deletion is deliberately not exposed: an agent fills, organizes, and reads a data room; removing deal documents stays a human decision. An agent also can't upload from, or download into, a hidden folder (`~/.ssh`, a `.env` file) or the CLI's settings folder, and a folder it uploads goes without its hidden files; `mage upload` typed by a person is unchanged. `download_document` never replaces a file already on this machine or writes through a link: it refuses instead.
 
 ## What a key can and cannot do
 
-A key acts as the person who made it, **on their deals only**: it reaches exactly the deals that person can open, checked on every request, so taking someone off a deal takes their keys off it too. Every key can view; when it is made, it can also be allowed to download and to upload and organize (make folders, delete documents, add requests to the Request List and respond to them). Keys made by `mage login` can do all three. A key can't change deal settings, people or sharing, and can't make another key. Revoking a key under **Settings, API keys** stops it at once.
+A key acts as the person who made it, **on their deals only**: it reaches exactly the deals that person can open, checked on every request, so taking someone off a deal takes their keys off it too. Every key can view; when it is made, it can also be allowed to download, to upload and organize (make folders, delete documents, add requests to the Request List and respond to them), and to import from the accounts its maker connected to Mage. Keys made by `mage login` ask for all of these; where Mage doesn't offer importing to keys yet, the key is made without it. A key made before importing was offered can't import: run `mage login` again for one that can. A key can't change deal settings, people or sharing, and can't make another key. Revoking a key under **Settings, API keys** stops it at once.
+
+## Security
+
+- **No runtime dependencies.** Installing the CLI installs nothing else. Its two libraries, `commander` and `picocolors`, are built into `dist/index.js` at fixed versions, and their licenses are in `THIRD_PARTY_NOTICES`. `npm view @magelegal/cli dependencies` prints nothing.
+- **Built from public source.** Releases are built and published to npm by the release workflow (`.github/workflows/release.yml`) of the public repository [magelegal/mage-dataroom-cli](https://github.com/magelegal/mage-dataroom-cli), with npm provenance: a signed record of the commit and workflow that built each version, shown on the package's npm page. To check it yourself:
+
+  ```bash
+  npm view @magelegal/cli dist.signatures   # the registry's signature on the package
+  npm audit signatures                      # run in a project that installed it: checks signatures and provenance
+  ```
+
+- **What it reads and writes on your machine.**
+  - Its settings file, `~/.config/mage/config.json` (or `$XDG_CONFIG_HOME/mage/config.json`), readable only by you. It holds your keys and chosen deals.
+  - The files and folders you name to `mage upload` or `mage requests respond`, read to upload them. A folder goes with everything in it, hidden files included, except system clutter such as `.DS_Store` and `Thumbs.db`.
+  - The folder `mage download` saves into. Saved names never start with a dot or leave that folder, and a file of the same name already there is replaced.
+  - An agent using `mage mcp` gets less: it can't upload from, or download into, a hidden file or folder (`~/.ssh`, a `.env` file) or the CLI's settings folder, a folder it uploads goes without its hidden files, and a download never replaces a file already there.
+
+  `mage login` also opens your browser at the approval page. Nothing else on your machine is read or written.
+- **Nothing to install for Mage's hosted connector.** An MCP client such as Claude can connect to `https://api.magelegal.com/mcp` by its URL. That server runs on Mage's side and needs nothing on your machine.
 
 ## Development
 

@@ -1,12 +1,14 @@
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { PassThrough } from 'node:stream'
 import { join, resolve as resolvePath, sep } from 'node:path'
-import { type DocumentSummary, MageClient, type RequestItem } from '../client'
+import { type DocumentSummary, MageClient } from '../client'
 import type { RunContext } from '../context'
 import { McpServer, type McpTool } from '../mcp'
 import { buildTools } from '../commands/dataroom/mcp'
+import { NO_ROOM_GIVEN } from '../tools/schemas'
+import { NO_ANSWER, ONE_ANSWER } from '../tools/shared'
 import { isRelayPinned, resetRelayPin } from '../commands/dataroom/transport'
 
 const ECHO_TOOL: McpTool = {
@@ -72,92 +74,82 @@ test('tools/list tells the client which data room tools only read', async () => 
   })
   const tools = (res!.result as { tools: { name: string; annotations?: Record<string, boolean> }[] }).tools
   const hints = Object.fromEntries(tools.map((t) => [t.name, t.annotations]))
-  expect(hints.list_documents).toEqual({ readOnlyHint: true })
+  expect(hints.list_documents).toEqual({ readOnlyHint: true, openWorldHint: false })
+  expect(hints.list_requests).toEqual({ readOnlyHint: true, openWorldHint: false })
+  expect(hints.search_source).toEqual({ readOnlyHint: true, openWorldHint: true })
+  expect(hints.import_folders).toEqual({ readOnlyHint: false, destructiveHint: false, openWorldHint: true })
   expect(hints.upload_documents).toEqual({ readOnlyHint: false, destructiveHint: false, openWorldHint: true })
   expect(hints.download_document?.readOnlyHint).toBe(false)
-  expect(hints.list_requests).toEqual({ readOnlyHint: true })
-  expect(Object.keys(hints)).toEqual([
-    'list_documents',
-    'upload_documents',
-    'list_requests',
-    'create_request',
-    'respond_to_request',
-    'create_folder',
-    'download_document',
-    'query_schema',
-    'query',
-  ])
-  expect(hints.query_schema).toEqual({ readOnlyHint: true })
-  expect(hints.query).toEqual({ readOnlyHint: true })
-  expect(hints.create_request).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false })
-  expect(hints.respond_to_request).toEqual({ readOnlyHint: false, destructiveHint: false, openWorldHint: true })
+  expect(hints.query).toEqual({ readOnlyHint: true, openWorldHint: false })
 })
 
-const UNANSWERED = { category: 'Corporate Matters', section: 'Corporate Matters', status: 'Requested', response: null, resolution: null, documentIds: [] } as const
+async function withRoutes<T>(
+  route: (call: RoutedCall) => Response,
+  run: (tools: McpTool[], calls: RoutedCall[]) => Promise<T>,
+): Promise<T> {
+  const calls: RoutedCall[] = []
+  const previousFetch = globalThis.fetch
+  globalThis.fetch = (async (url: unknown, init?: { method?: string; body?: unknown }) => {
+    const call: RoutedCall = { url: String(url), method: init?.method ?? 'GET', body: init?.body }
+    calls.push(call)
+    return route(call)
+  }) as typeof fetch
+  try {
+    return await run(buildTools({}, () => ({ client: new MageClient(API, 'k'), roomId: 'room-1' })), calls)
+  } finally {
+    globalThis.fetch = previousFetch
+  }
+}
 
-const REQUESTS: RequestItem[] = [
-  { ...UNANSWERED, id: 'req-2', number: '1.2', title: 'Bylaws', documentIds: [] },
-  { ...UNANSWERED, id: 'req-1', number: '1.1', title: 'Certificate of Incorporation', documentIds: [] },
-]
+const WIRE_REQUEST = {
+  id: 'req-1',
+  number: { group: 1, row: 1 },
+  title: 'Certificate of Incorporation',
+  description: 'Certificate of Incorporation',
+  category: 'corporate-docs',
+  status: 'requested',
+  responseText: null,
+  fulfilledByDocumentIds: [],
+  practiceGroup: 'corporate',
+}
 
-test('an agent lists the Request List in order and responds to an item with a document already in the room', async () => {
-  const attached: { requestId: string; documentIds: string[] }[] = []
-  const tools = buildTools({}, async () =>
-    stubContext({
-      listRequests: async () => REQUESTS,
-      attachToRequest: async (_room: string, requestId: string, documentIds: string[]) => {
-        attached.push({ requestId, documentIds })
-        return { ...REQUESTS.find((r) => r.id === requestId)!, status: 'Received', documentIds }
-      },
-    }),
-  )
+test('an agent reads a page of the Request List, files a request, and answers by document id or in words, one per call', async () => {
+  await withRoutes(
+    (call) => {
+      if (call.url.includes('/document-requests?')) return Response.json({ requests: [WIRE_REQUEST], total: 1 })
+      if (call.url.endsWith('/projects/room-2/document-requests')) {
+        return Response.json({ ...WIRE_REQUEST, id: 'req-3', ...JSON.parse(String(call.body)) })
+      }
+      if (call.url.endsWith('/document-requests/req-1/fulfill')) {
+        return Response.json({ ...WIRE_REQUEST, status: 'received', fulfilledByDocumentIds: ['doc-1'] })
+      }
+      if (call.url.endsWith('/document-requests/req-1/status')) {
+        return Response.json({ ...WIRE_REQUEST, status: 'received', responseText: JSON.parse(String(call.body)).responseText })
+      }
+      throw new Error(`unrouted fetch: ${call.url}`)
+    },
+    async (tools, calls) => {
+      const listed = (await toolByName(tools, 'list_requests').handler({ limit: 50 })) as { requests: Record<string, unknown>[] }
+      expect(calls[0]!.url).toBe(`${API}/api/v1/projects/room-1/document-requests?sort_by=created_at&sort_order=asc&skip=0&limit=50`)
+      expect(listed.requests[0]).not.toHaveProperty('practiceGroup')
 
-  const listed = (await toolByName(tools, 'list_requests').handler({})) as { items: RequestItem[] }
-  expect(listed.items.map((i) => i.number)).toEqual(['1.1', '1.2'])
+      const added = (await toolByName(tools, 'create_request').handler({ room: 'room-2', title: 'Board Minutes', category: 'corporate-docs' })) as Record<string, unknown>
+      expect(JSON.parse(String(calls[1]!.body))).toMatchObject({ title: 'Board Minutes', description: 'Board Minutes', category: 'corporate-docs' })
+      expect(added.id).toBe('req-3')
 
-  const result = (await toolByName(tools, 'respond_to_request').handler({
-    request: '1.2',
-    documents: ['01-Corporate/Charter.pdf'],
-  })) as { request: RequestItem; linked: string[] }
-  expect(attached).toEqual([{ requestId: 'req-2', documentIds: ['doc-1'] }])
-  expect([result.request.status, result.linked]).toEqual(['Received', ['doc-1']])
+      const linked = (await toolByName(tools, 'respond_to_request').handler({ request: 'req-1', documents: ['doc-1'] })) as Record<string, unknown>
+      expect(JSON.parse(String(calls[2]!.body))).toEqual({ addDocumentIds: ['doc-1'], partial: false })
+      expect(linked.status).toBe('received')
 
-  await expect(toolByName(tools, 'respond_to_request').handler({ request: '4.4', documents: ['doc-1'] })).rejects.toThrow(
-    'No request "4.4" on the Request List.',
-  )
-})
+      await toolByName(tools, 'respond_to_request').handler({ request: 'req-1', text: 'No amendments since formation.', received: true })
+      expect(JSON.parse(String(calls[3]!.body))).toEqual({ responseText: 'No amendments since formation.', status: 'received' })
 
-test('an agent adds an item to a section the list names and answers another in words', async () => {
-  const created: unknown[] = []
-  const answered: { id: string; text: string; markReceived: boolean }[] = []
-  const tools = buildTools({}, async () =>
-    stubContext({
-      listRequests: async () => REQUESTS,
-      createRequest: async (_room: string, item: { title: string; category: string | null }) => {
-        created.push(item)
-        return { ...UNANSWERED, ...item, id: 'req-3', number: '1.3', documentIds: [] }
-      },
-      respondToRequest: async (_room: string, item: RequestItem, response: { text: string; markReceived: boolean }) => {
-        answered.push({ id: item.id, ...response })
-        return { ...item, status: 'Received', response: response.text }
-      },
-    }),
-  )
-
-  const added = (await toolByName(tools, 'create_request').handler({ title: 'Board Minutes', section: 'Corporate Matters' })) as RequestItem
-  expect(created).toEqual([{ title: 'Board Minutes', description: undefined, category: 'Corporate Matters' }])
-  expect(added.number).toBe('1.3')
-
-  const outcome = (await toolByName(tools, 'respond_to_request').handler({
-    request: '1.1',
-    text: 'No amendments since formation.',
-    received: true,
-  })) as { request: RequestItem; linked: string[] }
-  expect(answered).toEqual([{ id: 'req-1', text: 'No amendments since formation.', markReceived: true }])
-  expect([outcome.request.status, outcome.linked]).toEqual(['Received', []])
-
-  await expect(toolByName(tools, 'respond_to_request').handler({ request: '1.1' })).rejects.toThrow(
-    'A response needs files, documents, text, or any mix.',
+      await expect(
+        toolByName(tools, 'respond_to_request').handler({ request: 'req-1', documents: ['doc-1'], text: 'Attached.' }),
+      ).rejects.toThrow(ONE_ANSWER)
+      await expect(toolByName(tools, 'respond_to_request').handler({ request: 'req-1' })).rejects.toThrow(NO_ANSWER)
+      expect(calls).toHaveLength(4)
+    },
   )
 })
 
@@ -255,121 +247,70 @@ function toolByName(tools: McpTool[], name: string): McpTool {
   return tool
 }
 
-test('list_documents summarizes rows and filters by folder', async () => {
-  const tools = buildTools({}, async () => stubContext())
-  const all = (await toolByName(tools, 'list_documents').handler({})) as { count: number }
-  expect(all.count).toBe(2)
-
-  const scoped = (await toolByName(tools, 'list_documents').handler({ folder: '01-Corporate' })) as {
-    count: number
-    documents: { id: string; indexNumber: string | null }[]
-  }
-  expect(scoped.count).toBe(1)
-  expect(scoped.documents[0]!.id).toBe('doc-1')
-  expect(scoped.documents[0]!.indexNumber).toBe('1.1')
+test('list_documents asks the room for one page of one folder and returns each document with its id', async () => {
+  await withRoutes(
+    () =>
+      Response.json({
+        documents: [{ id: 'doc-1', name: 'Charter.pdf', folder_path: '01-Corporate', status: 'ready', vault_index_number: '1.1', s3_key: 'x' }],
+        total: 1,
+        has_more: false,
+      }),
+    async (tools, calls) => {
+      const page = (await toolByName(tools, 'list_documents').handler({ room: 'room-9', folder: '01-Corporate', skip: 100 })) as {
+        documents: Record<string, unknown>[]
+        has_more: boolean
+      }
+      expect(calls[0]!.url).toBe(`${API}/api/v1/projects/room-9/documents?exclude_shortcuts=true&skip=100&limit=100&folder_path=01-Corporate`)
+      expect(page.documents).toEqual([{ id: 'doc-1', name: 'Charter.pdf', folder_path: '01-Corporate', status: 'ready', vault_index_number: '1.1' }])
+      expect(page.has_more).toBe(false)
+    },
+  )
 })
 
-test('an agent reads the schema, then pages through a query, and gets a refusal back as text it can act on', async () => {
-  const sent: Record<string, unknown>[] = []
+test('a room tool with no room given and none chosen asks for one, and sends nothing', async () => {
+  const sent: string[] = []
   const previousFetch = globalThis.fetch
-  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
-    expect(String(url)).toBe('https://api.example.com/api/v1/query')
-    const body = JSON.parse(String(init?.body)) as Record<string, unknown>
-    sent.push(body)
-    if (body.operation === 'schema') {
-      return Response.json({
-        items: [{ name: 'documents', description: 'One row per document', available: true, unavailableReason: null, fields: [] }],
-        total: 1,
-        hasMore: false,
-      })
-    }
-    if (JSON.stringify(body.filter).includes('$regex')) {
-      return Response.json({ detail: 'Regular expressions are not allowed. Filter on exact values; distinct lists them.' }, { status: 422 })
-    }
-    return Response.json({ items: [{ _id: 'doc-3', project_id: 'room-1', name: 'Bylaws' }], total: 3, hasMore: false })
+  globalThis.fetch = (async (url: unknown) => {
+    sent.push(String(url))
+    return Response.json({})
   }) as typeof fetch
   try {
-    const srv = server(
-      buildTools({}, async () => stubContext(), () => ({ client: new MageClient('https://api.example.com', 'mk_test'), roomId: 'room-1' })),
-    )
-    const call = async (name: string, args: Record<string, unknown>) =>
-      (await roundTrip(srv, { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } }))!.result as {
-        content: { text: string }[]
-        isError?: boolean
-      }
-
-    const schema = await call('query_schema', { deals: 'all' })
-    expect(JSON.parse(schema.content[0]!.text).collections[0].name).toBe('documents')
-
-    const page = await call('query', { operation: 'find', collection: 'documents', filter: { name: 'Bylaws' }, skip: 2, limit: 2 })
-    expect(JSON.parse(page.content[0]!.text)).toEqual({
-      total: 3,
-      hasMore: false,
-      skip: 2,
-      items: [{ _id: 'doc-3', project_id: 'room-1', name: 'Bylaws' }],
-    })
-    expect(sent[1]).toEqual({
-      operation: 'find',
-      deals: ['room-1'],
-      collection: 'documents',
-      filter: { name: 'Bylaws' },
-      skip: 2,
-      limit: 2,
-    })
-
-    const refused = await call('query', { operation: 'find', collection: 'documents', filter: { name: { $regex: 'By' } } })
-    expect(refused.isError).toBe(true)
-    expect(refused.content[0]!.text).toBe('Regular expressions are not allowed. Filter on exact values; distinct lists them.')
+    const tools = buildTools({}, () => ({ client: new MageClient(API, 'k') }))
+    await expect(toolByName(tools, 'list_imports').handler({})).rejects.toThrow(NO_ROOM_GIVEN)
+    expect(sent).toEqual([])
   } finally {
     globalThis.fetch = previousFetch
   }
 })
 
-test('an agent searches with $search, reads a hit in full, and gets back a refusal when its key cannot read text', async () => {
+test('an agent asks in SQL alone, the room named in its own WHERE, and gets a refusal back as the server words it', async () => {
   const sent: Record<string, unknown>[] = []
   const previousFetch = globalThis.fetch
-  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+  const takesSql = 'query: search() takes the words as one quoted text.'
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+    expect(String(url)).toBe('https://api.example.com/api/v1/query')
     const body = JSON.parse(String(init?.body)) as Record<string, unknown>
     sent.push(body)
-    if (body.operation === 'aggregate') {
-      return Response.json({ items: [{ _id: 'doc-7', name: 'Convertible Note', rank: 1 }], total: 1, hasMore: false })
-    }
-    if ((body.filter as { document_id?: string }).document_id === 'doc-8') {
-      return Response.json({ detail: 'This key can view documents but not read their text.' }, { status: 403 })
-    }
-    return Response.json({
-      items: [{ _id: 'doc-7#12', document_id: 'doc-7', project_id: 'room-1', page: 3, block: 12, type: 'text', content: 'Upon a Change of Control, the Notes convert.' }],
-      total: 1,
-      hasMore: false,
-    })
+    if (String(body.sql).includes('search(name)')) return Response.json({ detail: takesSql }, { status: 422 })
+    return Response.json({ columns: ['name', 'n'], rows: [['Bylaws', 3]], truncated: false })
   }) as typeof fetch
   try {
-    const srv = server(
-      buildTools({}, async () => stubContext(), () => ({ client: new MageClient('https://api.example.com', 'mk_test'), roomId: 'room-1' })),
-    )
+    const srv = server(buildTools({}, () => ({ client: new MageClient('https://api.example.com', 'mk_test'), roomId: 'room-1' })))
     const call = async (name: string, args: Record<string, unknown>) =>
       (await roundTrip(srv, { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } }))!.result as {
         content: { text: string }[]
         isError?: boolean
       }
+    const asked = "SELECT name, count(*) AS n FROM documents WHERE room_id = 'room-2' GROUP BY name"
 
-    const pipeline = [{ $search: { phrase: { query: 'change of control', path: 'text' } } }, { $project: { name: 1, rank: 1 } }]
-    const hits = await call('query', { operation: 'aggregate', collection: 'documents', pipeline })
-    expect(JSON.parse(hits.content[0]!.text).items).toEqual([{ _id: 'doc-7', name: 'Convertible Note', rank: 1 }])
-    expect(sent[0]).toEqual({ operation: 'aggregate', deals: ['room-1'], collection: 'documents', pipeline, skip: 0 })
+    const answered = await call('query', { sql: asked })
+    const refused = await call('query', { sql: 'SELECT * FROM search(name)' })
+    const empty = await call('query', {})
 
-    const read = await call('query', { operation: 'read', filter: { document_id: 'doc-7', block: { $gte: 10, $lte: 14 } } })
-    expect(JSON.parse(read.content[0]!.text).items[0].content).toBe('Upon a Change of Control, the Notes convert.')
-    expect(sent[1]).toEqual({ operation: 'read', deals: ['room-1'], filter: { document_id: 'doc-7', block: { $gte: 10, $lte: 14 } }, skip: 0 })
-
-    const refused = await call('query', { operation: 'read', filter: { document_id: 'doc-8' } })
-    expect(refused.isError).toBe(true)
-    expect(refused.content[0]!.text).toBe('This key can view documents but not read their text.')
-
-    const renamed = await call('query', { operation: 'passages', filter: { document_id: 'doc-7' } })
-    expect(renamed.isError).toBe(true)
-    expect(renamed.content[0]!.text).toBe('`operation` must be one of find, count, distinct, aggregate, read. For the fields, call query_schema.')
-    expect(sent).toHaveLength(3)
+    expect(JSON.parse(answered.content[0]!.text)).toEqual({ columns: ['name', 'n'], rows: [['Bylaws', 3]], truncated: false })
+    expect(sent).toEqual([{ sql: asked }, { sql: 'SELECT * FROM search(name)' }])
+    expect([refused.isError, refused.content[0]!.text]).toEqual([true, takesSql])
+    expect([empty.isError, empty.content[0]!.text]).toEqual([true, 'Pass `sql`.'])
   } finally {
     globalThis.fetch = previousFetch
   }
@@ -382,7 +323,7 @@ test('create_folder normalizes the path and requires one', async () => {
   })) as { path: string }
   expect(created.path).toBe('01-Corporate/Charters')
 
-  await expect(toolByName(tools, 'create_folder').handler({})).rejects.toThrow('`folderPath` is required')
+  await expect(toolByName(tools, 'create_folder').handler({})).rejects.toThrow('Pass `folderPath`.')
 })
 
 test('upload_documents validates paths before resolving the room', async () => {
@@ -537,16 +478,10 @@ test('upload_documents reports the file it uploaded and the document it became',
   expect(result.results[0]!.documentId).toBe('d1')
 })
 
-test('respond_to_request uploads the files and attaches them with the documents named, in one attach', async () => {
-  const { calls, result } = await uploadThroughRoutes(storageOk(), 'respond_to_request', {
-    request: '1.3',
-    documents: ['Legal/Minutes 2025.pdf'],
-  })
+test('upload_documents puts the files in the room the agent names', async () => {
+  const { calls } = await uploadThroughRoutes(storageOk(), 'upload_documents', { room: 'room-2' })
 
-  const attach = calls.find((c) => c.url.endsWith('/fulfill'))!
-  expect(attach.url).toBe(`${API}/api/v1/projects/room-1/document-requests/req-1/fulfill`)
-  expect(JSON.parse(attach.body as string)).toEqual({ addDocumentIds: ['d1', 'doc-7'], partial: false })
-  expect((result as UploadToolResult & { request: RequestItem }).request.status).toBe('Received')
+  expect(calls.find((c) => c.url.includes('/initiate'))!.url).toBe(`${API}/api/v1/uploads/multipart/initiate?project_id=room-2`)
 })
 
 test('upload_documents never counts a failed file as uploaded', async () => {
@@ -633,8 +568,8 @@ test('the room context is resolved once and cached across tool calls', async () 
     resolutions += 1
     return stubContext()
   })
-  await toolByName(tools, 'list_documents').handler({})
-  await toolByName(tools, 'list_documents').handler({ folder: '01-Corporate' })
+  await toolByName(tools, 'create_folder').handler({ folderPath: 'Corporate' })
+  await toolByName(tools, 'create_folder').handler({ folderPath: 'Corporate/Charters' })
   expect(resolutions).toBe(1)
 })
 
@@ -715,9 +650,6 @@ test('an agent cannot upload a hidden folder or the CLI settings, and nothing is
     await expect(upload.handler({ paths: [join(home, 'settings', 'mage')] })).rejects.toThrow(
       "An agent can't upload the CLI's settings folder",
     )
-    await expect(
-      toolByName(tools, 'respond_to_request').handler({ request: '1.1', paths: [join(home, '.ssh')] }),
-    ).rejects.toThrow("An agent can't upload hidden files or folders")
     expect(calls).toEqual([])
   })
 })
@@ -760,6 +692,49 @@ test('an agent cannot download into a hidden folder or the CLI settings', async 
       savedTo: string
     }
     expect(readFileSync(saved.savedTo, 'utf8')).toBe(DOWNLOAD_BODY)
+  })
+})
+
+test('an agent never overwrites a file on this machine or writes through a link, and nothing is fetched', async () => {
+  await inAgentHome(async (home, calls, tools) => {
+    const download = toolByName(tools, 'download_document')
+    const deal = join(home, 'Deal')
+    const elsewhere = join(home, 'elsewhere.txt')
+    mkdirSync(deal)
+    writeFileSync(join(deal, 'Charter.pdf'), 'the attorney’s own copy')
+    writeFileSync(elsewhere, 'a file the link points at')
+    const linked = join(home, 'Linked')
+    mkdirSync(linked)
+    symlinkSync(elsewhere, join(linked, 'Charter.pdf'))
+
+    await expect(download.handler({ document: 'doc-9', destDir: deal })).rejects.toThrow(
+      `"${join(deal, 'Charter.pdf')}" is already there, so it was left as it is.`,
+    )
+    await expect(download.handler({ document: 'doc-9', destDir: linked })).rejects.toThrow('is already there')
+
+    expect(readFileSync(join(deal, 'Charter.pdf'), 'utf8')).toBe('the attorney’s own copy')
+    expect(readFileSync(elsewhere, 'utf8')).toBe('a file the link points at')
+    expect(calls).toEqual([])
+  })
+})
+
+test('with no folder named, an agent downloads into the current folder only when it is not hidden', async () => {
+  await inAgentHome(async (home, _calls, tools) => {
+    const download = toolByName(tools, 'download_document')
+    const before = process.cwd()
+    try {
+      mkdirSync(join(home, '.ssh'))
+      process.chdir(join(home, '.ssh'))
+      await expect(download.handler({ document: 'doc-9' })).rejects.toThrow("An agent can't download into a hidden folder")
+      expect(existsSync(join(home, '.ssh', 'Charter.pdf'))).toBe(false)
+
+      mkdirSync(join(home, 'Deal'))
+      process.chdir(join(home, 'Deal'))
+      const saved = (await download.handler({ document: 'doc-9' })) as { savedTo: string }
+      expect(readFileSync(join(home, 'Deal', saved.savedTo), 'utf8')).toBe(DOWNLOAD_BODY)
+    } finally {
+      process.chdir(before)
+    }
   })
 })
 

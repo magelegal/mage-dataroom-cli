@@ -134,27 +134,13 @@ test('listRooms reads the deals the key can open, a page at a time', async () =>
   expect(calls[0]!.url).toBe('https://api.example.com/api/v1/projects?skip=0&limit=100')
 })
 
-test('mintApiKey asks for a key that can download and organize; revokeApiKey hits the revoke path', async () => {
-  responder = () =>
-    new Response(
-      JSON.stringify({ id: 'key_1', name: 'CLI — laptop', keyPrefix: 'mk_live_ab', key: 'mk_live_secret' }),
-      { status: 201, headers: { 'content-type': 'application/json' } },
-    )
+test('revokeApiKey hits the revoke path', async () => {
   const client = new MageClient('https://api.example.com', { kind: 'bearer', token: 'jwt-1' })
-
-  const minted = await client.mintApiKey('CLI — laptop', 'intent-1')
-  expect(minted.key).toBe('mk_live_secret')
-  expect(calls[0]!.url).toBe('https://api.example.com/api/v1/api-keys')
-  expect(JSON.parse(calls[0]!.init.body as string)).toEqual({
-    name: 'CLI — laptop',
-    access: ['download', 'organize'],
-    idempotencyKey: 'intent-1',
-  })
 
   responder = () => new Response(null, { status: 204 })
   await client.revokeApiKey('key_1')
-  expect(calls[1]!.url).toBe('https://api.example.com/api/v1/api-keys/key_1/revoke')
-  expect(calls[1]!.init.method).toBe('POST')
+  expect(calls[0]!.url).toBe('https://api.example.com/api/v1/api-keys/key_1/revoke')
+  expect(calls[0]!.init.method).toBe('POST')
 })
 
 test('fetchAuthConfig is unauthenticated and reads the camelCase clientId', async () => {

@@ -16,6 +16,7 @@ export interface McpToolAnnotations {
  *  A thrown Error becomes an `isError` tool result (not a protocol error). */
 export interface McpTool {
   name: string
+  title?: string
   description: string
   inputSchema: Record<string, unknown>
   annotations?: McpToolAnnotations
@@ -70,6 +71,7 @@ export class McpServer {
         return respond(msg.id, {
           tools: this.tools.map((t) => ({
             name: t.name,
+            ...(t.title ? { title: t.title } : {}),
             description: t.description,
             inputSchema: t.inputSchema,
             ...(t.annotations ? { annotations: t.annotations } : {}),

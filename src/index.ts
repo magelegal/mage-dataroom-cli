@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-import { Command } from 'commander'
-import { ApiError, QUERY_MAX_LIMIT } from './client'
+import { Argument, Command } from 'commander'
+import { ApiError } from './client'
 import { downloadCommand } from './commands/dataroom/download'
+import { importFilesCommand, importFoldersCommand, importsCommand } from './commands/dataroom/imports'
 import { lsCommand } from './commands/dataroom/ls'
 import { loginCommand } from './commands/dataroom/login'
 import { logoutCommand } from './commands/dataroom/logout'
@@ -12,6 +13,12 @@ import { requestsAddCommand, requestsCommand } from './commands/dataroom/request
 import { requestsRespondCommand } from './commands/dataroom/respond'
 import { rmCommand } from './commands/dataroom/rm'
 import { roomsCommand } from './commands/dataroom/rooms'
+import {
+  PROVIDERS,
+  sourcesBrowseCommand,
+  sourcesConnectCommand,
+  sourcesSearchCommand,
+} from './commands/dataroom/sources'
 import { uploadCommand } from './commands/dataroom/upload'
 import { useCommand } from './commands/dataroom/use'
 import { CliError } from './context'
@@ -112,7 +119,7 @@ program
 program
   .command('use')
   .helpGroup('Data room:')
-  .argument('[deal]', 'Deal id or name to upload into')
+  .argument('[deal]', 'Deal id or name to upload into. Leave out to see the deal in use and its id')
   .option('--org <organization>', 'Switch to this organization (id or name) first. Without a deal, only switch')
   .description('Switch which deal this machine uploads into, or which organization it works in')
   .action((room, _opts, cmd) => run(() => useCommand(room, cmd.optsWithGlobals())))
@@ -172,99 +179,106 @@ program
   .description('Create an empty folder in the room')
   .action((folder, _opts, cmd) => run(() => mkdirCommand(folder, cmd.optsWithGlobals())))
 
-const query = program
+program
   .command('query')
   .helpGroup('Data room:')
-  .description('Read your deals\' documents, how they relate, folders, requests and parties, without changing anything')
+  .argument('<sql>', 'One SQL SELECT statement, or - to read it from stdin')
+  .description("Ask your rooms' documents, links, folders, requests and parties one SQL question, without changing anything")
   .addHelpText(
     'after',
     `
-Start with \`mage query schema\` to see each collection's fields. Filters match exact values, so use
-\`mage query distinct\` to learn a field's values first. To find the documents that use given words, start an
-aggregate on documents with a $search stage. JSON goes in single quotes, or pass - to read it from stdin.
+One question reads every room this key can open in its organization, and only what you can see in Mage. Start
+with SELECT * FROM tables and SELECT * FROM columns: they say how many rows you have and how wide each column
+is. A question loads only the columns it names, up to 64 MB, and an answer holds at most 500 rows or 40 KB;
+a cut answer ends with a note saying it is not the whole answer, and one that reaches the SQL's own LIMIT
+with a note that more rows may exist.
+A search() returns at most 5,000 matches and highlights the 100 best of each search string. One used only for
+its room_id counts at any size, as one count(*) or one count per room with
+SELECT s.room_id, count(*) FROM search('<words>') s GROUP BY s.room_id, even inside a subquery, WITH or UNION.
+
+Tables: rooms, documents, folders, document_relationships, requests, parties. Every row has room_id, its
+room's id. To ask about one room, add WHERE room_id = '<id>', and a table joined ON its room_id = d.room_id
+takes d's rooms; \`mage use\` shows the current room's id, and
+SELECT id, name FROM rooms WHERE name ILIKE '%seed%' finds one by name. DESCRIBE <table> lists a table's columns,
+their types and what each holds.
+
+search('<words>') finds the documents that use every word, ranked; words in double quotes must stand together,
+as in search('"laws of the State of Delaware" governed'). Search for a clause's own words, never its heading:
+headings match few documents. To tally a clause across every room with no list, first read the highlights of
+search('governed "laws of"') to find which places appear, then count each phrase in its own search(), like
+search('"laws of the State of Delaware" governed'), and join the counts with UNION ALL. To find a clause across
+many rooms, search its defined term or operative words and read the few matching documents with text(), rather
+than batching rooms to see every highlight. A highlight is a fragment of at most 300 characters, so read the whole
+clause with text('<document id>'), which returns a document's text block by block, with a key that can download.
+One question reads at most 20 documents and 20,000 blocks with text(); a WHERE on the blocks' content, type, page
+or block in the same SELECT counts only the blocks it keeps.
 
 Examples:
-  mage query schema
-  mage query distinct documents detected_document_type
-  mage query find documents '{"detected_document_type": "stock_purchase_agreement"}' --limit 20
-  mage query count documents '{"detected_document_type": "convertible_note"}' --deals all
-  mage query aggregate documents '[{"$search": {"phrase": {"query": "change of control", "path": "text"}}}]'
-  mage query read '{"document_id": "<id>", "block": {"$gte": 40, "$lte": 60}}'
-  mage query aggregate documents - < pipeline.json
-  mage query find deals --deals all --orgs all
+  mage query "SELECT id, name FROM rooms"
+  mage query "SELECT detected_document_type, count(*) AS n FROM documents WHERE room_id = '<id>' GROUP BY ALL ORDER BY n DESC"
+  mage query "SELECT d.name, s.rank FROM search('change of control') s JOIN documents d ON d.id = s.document_id ORDER BY s.rank"
+  mage query - < question.sql
 `,
   )
+  .action((sql, _opts, cmd) => run(() => queryCommand(sql, cmd.optsWithGlobals())))
 
-function queryFlags(cmd: Command, { paged }: { paged: boolean }): Command {
-  cmd
-    .option('--deals <deals>', 'current (the deal from `mage use`), all, or deal ids separated by commas', 'current')
-    .option('--orgs <orgs>', 'current, or all to ask every organization you are signed in to', 'current')
-  if (!paged) return cmd
-  return cmd
-    .option('--limit <n>', `Rows per page, from 1 to ${QUERY_MAX_LIMIT}`)
-    .option('--skip <n>', 'Rows to skip, to get the next page')
-    .option('--all-pages', 'Keep asking until every row is in')
-}
+const provider = () => new Argument('<provider>', 'Where the files live').choices(PROVIDERS)
 
-queryFlags(
-  query.command('schema').description('List each collection, its fields, what they mean and how often they are filled'),
-  { paged: false },
-).action((_opts, cmd) => run(() => queryCommand('schema', {}, cmd.optsWithGlobals())))
+const sources = program
+  .command('sources')
+  .helpGroup('Data room:')
+  .description('Find folders and files in your connected SharePoint, OneDrive, Google Drive, Dropbox or Box')
 
-queryFlags(
-  query
-    .command('find')
-    .argument('<collection>', 'documents, relationships, folders, requests, parties or deals')
-    .argument('[filter]', 'A JSON filter object, or - to read it from stdin')
-    .option('--sort <json>', 'A JSON sort object, like \'{"agreement_date": -1}\'')
-    .option('--projection <json>', 'A JSON projection, like \'{"name": 1}\'')
-    .description('List the rows that match a filter'),
-  { paged: true },
-).action((collection, filter, _opts, cmd) =>
-  run(() => queryCommand('find', { collection, json: filter }, cmd.optsWithGlobals())),
-)
+sources
+  .command('search')
+  .addArgument(provider())
+  .argument('<query>', 'Words in the folder or file name')
+  .option('--kinds <kinds>', 'folders, files, or all', 'all')
+  .option('--cursor <cursor>', 'The cursor a previous search printed, for more matches')
+  .description('Search a connected account for folders and files by name, with their ids')
+  .action((p, q, _opts, cmd) => run(() => sourcesSearchCommand(p, q, cmd.optsWithGlobals())))
 
-queryFlags(
-  query
-    .command('count')
-    .argument('<collection>', 'documents, relationships, folders, requests, parties or deals')
-    .argument('[filter]', 'A JSON filter object, or - to read it from stdin')
-    .description('Count the rows that match a filter'),
-  { paged: false },
-).action((collection, filter, _opts, cmd) =>
-  run(() => queryCommand('count', { collection, json: filter }, cmd.optsWithGlobals())),
-)
+sources
+  .command('browse')
+  .addArgument(provider())
+  .argument('[folder-id]', 'The folder to browse, from search or an earlier browse. Leave out for the top level')
+  .description("List a folder's folders and files, with their ids")
+  .action((p, folderId, _opts, cmd) => run(() => sourcesBrowseCommand(p, folderId, cmd.optsWithGlobals())))
 
-queryFlags(
-  query
-    .command('distinct')
-    .argument('<collection>', 'documents, relationships, folders, requests, parties or deals')
-    .argument('<field>', 'The field whose values to list')
-    .argument('[filter]', 'A JSON filter object, or - to read it from stdin')
-    .description('List the values a field holds, with how many rows hold each'),
-  { paged: true },
-).action((collection, field, filter, _opts, cmd) =>
-  run(() => queryCommand('distinct', { collection, field, json: filter }, cmd.optsWithGlobals())),
-)
+sources
+  .command('connect')
+  .addArgument(provider())
+  .description('Print the link that connects an account to Mage')
+  .action((p, _opts, cmd) => run(() => sourcesConnectCommand(p, cmd.optsWithGlobals())))
 
-queryFlags(
-  query
-    .command('aggregate')
-    .argument('<collection>', 'The collection the pipeline starts from')
-    .argument('[pipeline]', 'A JSON array of stages, or - to read it from stdin')
-    .description('Run an aggregation pipeline: find documents by their words with $search, join collections with $lookup, $graphLookup or $unionWith'),
-  { paged: true },
-).action((collection, pipeline, _opts, cmd) =>
-  run(() => queryCommand('aggregate', { collection, json: pipeline }, cmd.optsWithGlobals())),
-)
+const importCommand = program
+  .command('import')
+  .helpGroup('Data room:')
+  .description('Copy folders or files from a connected account into the deal in use. Mage fetches them itself')
 
-queryFlags(
-  query
-    .command('read')
-    .argument('<filter>', 'A JSON filter that names document_id, or - to read it from stdin')
-    .description('Read documents\' text block by block: page, block, type and content. Needs a key that can download'),
-  { paged: true },
-).action((filter, _opts, cmd) => run(() => queryCommand('read', { json: filter }, cmd.optsWithGlobals())))
+importCommand
+  .command('folders')
+  .addArgument(provider())
+  .argument('<folder-ids...>', 'Folder ids, from `mage sources search` or `browse`')
+  .option('--to <folder>', "Folder in the data room for these folders' contents. Mage creates it if missing")
+  .option('--no-subfolders', 'Leave out their subfolders')
+  .description('Copy whole folders: one import each')
+  .action((p, ids, _opts, cmd) => run(() => importFoldersCommand(p, ids, cmd.optsWithGlobals())))
+
+importCommand
+  .command('files')
+  .addArgument(provider())
+  .argument('<file-ids...>', 'File ids, from `mage sources search` or `browse`')
+  .option('--to <folder>', 'Folder in the data room for these files. Mage creates it if missing')
+  .description('Copy chosen files, as one import')
+  .action((p, ids, _opts, cmd) => run(() => importFilesCommand(p, ids, cmd.optsWithGlobals())))
+
+program
+  .command('imports')
+  .helpGroup('Data room:')
+  .argument('[import-id]', "An import's id, to show its status and which files failed")
+  .description("List the deal's recent imports, or show one")
+  .action((importId, _opts, cmd) => run(() => importsCommand(importId, cmd.optsWithGlobals())))
 
 program
   .command('mcp')

@@ -37,8 +37,12 @@ bun run typecheck
 bun run build
 ```
 
-Zero runtime dependencies beyond `commander` and `picocolors` — this runs via `npx` on
-strangers' machines, so keep it that way. The Node floor is 20 in `engines`; don't raise it
+Zero runtime dependencies — this runs via `npx` on strangers' machines, so keep it that
+way. A library the CLI needs is bundled into `dist/index.js` (tsup `noExternal`), pinned
+to an exact version in `devDependencies`, named in `BUNDLED_PACKAGES` in
+`src/__tests__/bundle.guard.test.ts`, and its license copied into `THIRD_PARTY_NOTICES`.
+That guard fails on a runtime dependency, an inexact devDependency, a bundle import that
+is not a `node:` builtin, or a listed package whose license is missing from the notices. The Node floor is 20 in `engines`; don't raise it
 for a convenience.
 
 ## Releasing

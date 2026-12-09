@@ -1,6 +1,6 @@
 {
   "name": "@magelegal/cli",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "mcpName": "com.magelegal/dataroom",
   "description": "Upload and organize a Mage data room from the command line \u2014 built for humans and AI agents.",
   "type": "module",
@@ -10,7 +10,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES"
   ],
   "engines": {
     "node": ">=20"
@@ -42,14 +43,12 @@
   "bugs": {
     "url": "https://github.com/magelegal/mage-dataroom-cli/issues"
   },
-  "dependencies": {
-    "commander": "^14.0.3",
-    "picocolors": "^1.1.1"
-  },
   "devDependencies": {
-    "@types/bun": "^1.1.14",
-    "@types/node": "^22.10.0",
-    "tsup": "^8.3.5",
-    "typescript": "^5.7.2"
+    "@types/bun": "1.3.14",
+    "@types/node": "22.20.0",
+    "commander": "14.0.3",
+    "picocolors": "1.1.1",
+    "tsup": "8.5.1",
+    "typescript": "5.9.3"
   }
 }

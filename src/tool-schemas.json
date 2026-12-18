@@ -15,7 +15,14 @@
           "maximum": 100,
           "description": "How many to return, at most 100."
         }
-      }
+      },
+      "examples": [
+        {},
+        {
+          "skip": 100,
+          "limit": 100
+        }
+      ]
     }
   },
   "list_documents": {
@@ -45,6 +52,16 @@
       },
       "required": [
         "room"
+      ],
+      "examples": [
+        {
+          "room": "<id>"
+        },
+        {
+          "room": "<id>",
+          "folder": "Corporate/Charters",
+          "limit": 50
+        }
       ]
     }
   },
@@ -66,6 +83,12 @@
       "required": [
         "room",
         "folderPath"
+      ],
+      "examples": [
+        {
+          "room": "<id>",
+          "folderPath": "Financials/2025"
+        }
       ]
     }
   },
@@ -81,6 +104,93 @@
       },
       "required": [
         "document_id"
+      ],
+      "examples": [
+        {
+          "document_id": "<id>"
+        }
+      ]
+    }
+  },
+  "delete_document": {
+    "title": "Delete a document",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "document_id": {
+          "type": "string",
+          "description": "The document's id, as list_documents returns it."
+        }
+      },
+      "required": [
+        "document_id"
+      ],
+      "examples": [
+        {
+          "document_id": "<id>"
+        }
+      ]
+    }
+  },
+  "delete_folder": {
+    "title": "Delete a folder",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        },
+        "folderPath": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The folder's full path, such as Corporate/Charters."
+        },
+        "includeDocuments": {
+          "type": "boolean",
+          "description": "Also delete every document in the folder and its subfolders. Set it only when the person asked for the folder's documents to go as well."
+        }
+      },
+      "required": [
+        "room",
+        "folderPath"
+      ],
+      "examples": [
+        {
+          "room": "<id>",
+          "folderPath": "Spare"
+        },
+        {
+          "room": "<id>",
+          "folderPath": "Corporate/Drafts",
+          "includeDocuments": true
+        }
+      ]
+    }
+  },
+  "undo_delete": {
+    "title": "Undo a delete",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        },
+        "deletion_id": {
+          "type": "string",
+          "description": "The deletionId the delete's answer carried."
+        }
+      },
+      "required": [
+        "room",
+        "deletion_id"
+      ],
+      "examples": [
+        {
+          "room": "<id>",
+          "deletion_id": "<id>"
+        }
       ]
     }
   },
@@ -107,6 +217,15 @@
       },
       "required": [
         "room"
+      ],
+      "examples": [
+        {
+          "room": "<id>"
+        },
+        {
+          "room": "<id>",
+          "skip": 100
+        }
       ]
     }
   },
@@ -131,11 +250,34 @@
         "category": {
           "type": "string",
           "description": "The category to file it under."
+        },
+        "priority": {
+          "type": "string",
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low"
+          ],
+          "description": "How urgent the request is, most urgent first. Leave out for medium, which Mage shows as Moderate."
         }
       },
       "required": [
         "room",
         "title"
+      ],
+      "examples": [
+        {
+          "room": "<id>",
+          "title": "Board minutes"
+        },
+        {
+          "room": "<id>",
+          "title": "Stock ledger",
+          "description": "Every issuance and transfer since formation",
+          "category": "Corporate",
+          "priority": "high"
+        }
       ]
     }
   },
@@ -173,6 +315,149 @@
       "required": [
         "room",
         "request"
+      ],
+      "examples": [
+        {
+          "room": "<id>",
+          "request": "<id>",
+          "documents": [
+            "<id>"
+          ]
+        },
+        {
+          "room": "<id>",
+          "request": "<id>",
+          "text": "ExampleCo has no outstanding loans.",
+          "received": true
+        }
+      ]
+    }
+  },
+  "update_request": {
+    "title": "Edit a request",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        },
+        "request": {
+          "type": "string",
+          "description": "The request's id, as list_requests returns it."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The request's title."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What the request asks for, in a sentence."
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The category to move it to, exactly as list_requests shows one. A category the list doesn't have starts a new one."
+        },
+        "priority": {
+          "type": "string",
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low"
+          ],
+          "description": "How urgent the request is, most urgent first. Mage shows medium as Moderate."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "requested",
+            "outstanding",
+            "received",
+            "partial",
+            "under_review",
+            "not_applicable"
+          ],
+          "description": "Where the request stands. Mage shows partial as In progress and not_applicable as N/A; requested reopens a request. received and partial need a linked document or a written response, either already on the request or sent as responseText in this call."
+        },
+        "responseText": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The written response, replacing the earlier one. null clears it. The status stays as it is unless you send status too."
+        },
+        "dueDate": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "The day it is due, as YYYY-MM-DD. null clears it."
+        },
+        "requestedDay": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "The day it was asked for, as YYYY-MM-DD. It can be changed but not cleared."
+        },
+        "receivedDay": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "The day it came in, as YYYY-MM-DD. null clears it."
+        },
+        "assignedToUserId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The owner: the id of someone list_people shows with dealTeam true. null leaves the request with no owner."
+        }
+      },
+      "required": [
+        "room",
+        "request"
+      ],
+      "examples": [
+        {
+          "room": "<id>",
+          "request": "<id>",
+          "priority": "critical",
+          "dueDate": "2026-12-18",
+          "assignedToUserId": "<id>"
+        },
+        {
+          "room": "<id>",
+          "request": "<id>",
+          "title": "Signed board minutes",
+          "status": "requested",
+          "receivedDay": null
+        }
+      ]
+    }
+  },
+  "list_people": {
+    "title": "List a room's people",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id, as list_rooms returns it."
+        }
+      },
+      "required": [
+        "room"
+      ],
+      "examples": [
+        {
+          "room": "<id>"
+        }
       ]
     }
   },
@@ -215,6 +500,17 @@
       "required": [
         "provider",
         "query"
+      ],
+      "examples": [
+        {
+          "provider": "sharepoint",
+          "query": "Diligence"
+        },
+        {
+          "provider": "google_drive",
+          "query": "tax return",
+          "kinds": "files"
+        }
       ]
     }
   },
@@ -241,6 +537,15 @@
       },
       "required": [
         "provider"
+      ],
+      "examples": [
+        {
+          "provider": "box"
+        },
+        {
+          "provider": "box",
+          "folder_id": "<id>"
+        }
       ]
     }
   },
@@ -263,6 +568,11 @@
       },
       "required": [
         "provider"
+      ],
+      "examples": [
+        {
+          "provider": "dropbox"
+        }
       ]
     }
   },
@@ -324,6 +634,32 @@
         "room",
         "provider",
         "folders"
+      ],
+      "examples": [
+        {
+          "room": "<id>",
+          "provider": "sharepoint",
+          "folders": [
+            {
+              "folder_id": "<id>",
+              "folder_path": "/ExampleCo/Diligence"
+            }
+          ]
+        },
+        {
+          "room": "<id>",
+          "provider": "google_drive",
+          "folders": [
+            {
+              "folder_id": "<id>",
+              "include_subfolders": false
+            },
+            {
+              "folder_id": "<id>"
+            }
+          ],
+          "into": "Financials"
+        }
       ]
     }
   },
@@ -377,6 +713,19 @@
         "room",
         "provider",
         "files"
+      ],
+      "examples": [
+        {
+          "room": "<id>",
+          "provider": "box",
+          "files": [
+            {
+              "file_id": "<id>",
+              "name": "Lease.pdf"
+            }
+          ],
+          "into": "Real Estate"
+        }
       ]
     }
   },
@@ -392,6 +741,11 @@
       },
       "required": [
         "room"
+      ],
+      "examples": [
+        {
+          "room": "<id>"
+        }
       ]
     }
   },
@@ -407,6 +761,11 @@
       },
       "required": [
         "import_id"
+      ],
+      "examples": [
+        {
+          "import_id": "<id>"
+        }
       ]
     }
   },
@@ -422,6 +781,14 @@
       },
       "required": [
         "sql"
+      ],
+      "examples": [
+        {
+          "sql": "SELECT id, name FROM rooms WHERE name ILIKE '%series a%'"
+        },
+        {
+          "sql": "SELECT detected_document_type, count(*) AS n FROM documents WHERE room_id = '<id>' GROUP BY ALL ORDER BY n DESC LIMIT 20"
+        }
       ]
     }
   }

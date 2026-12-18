@@ -1,5 +1,5 @@
 import type { ImportRun, ImportStarted, ImportStatus } from '../../client'
-import { buildContext } from '../../context'
+import { buildContext, CliError } from '../../context'
 import * as output from '../../output'
 import { each } from '../../tools/shared'
 import { joinFolder } from '../../walk'
@@ -11,21 +11,31 @@ function started(run: ImportStarted): string {
   return `Importing ${run.fileCount} file${run.fileCount === 1 ? '' : 's'}. Import id: ${run.workflowId}`
 }
 
+function perId(ids: string[], values: string[] | undefined, option: string, kind: string): string[] | undefined {
+  if (values && values.length !== ids.length) {
+    throw new CliError(`Give one ${option} for each ${kind} id, in the same order: ${ids.length} here, not ${values.length}.`)
+  }
+  return values
+}
+
 /** Copy whole folders from a connected source into the deal in use: one import per folder. */
 export async function importFoldersCommand(
   provider: string,
   folderIds: string[],
-  opts: { to?: string; subfolders?: boolean; apiUrl?: string; json?: boolean },
+  opts: { to?: string; path?: string[]; name?: string[]; subfolders?: boolean; apiUrl?: string; json?: boolean },
 ): Promise<void> {
+  const paths = perId(folderIds, opts.path, '--path', 'folder')
+  const names = perId(folderIds, opts.name, '--name', 'folder')
   const { client, roomId } = await buildContext(opts)
   const into = joinFolder(opts.to)
+  const at = new Map(folderIds.map((id, i) => [id, i]))
   const folders = await each(folderIds, (folderId) =>
     client.importFolder(provider, {
       projectId: roomId,
       folderId,
       includeSubfolders: opts.subfolders !== false,
-      folderPath: null,
-      folderName: null,
+      folderPath: paths?.[at.get(folderId)!] ?? null,
+      folderName: names?.[at.get(folderId)!] ?? null,
       destinationFolderPath: into,
     }),
   )
@@ -45,13 +55,14 @@ export async function importFoldersCommand(
 export async function importFilesCommand(
   provider: string,
   fileIds: string[],
-  opts: { to?: string; apiUrl?: string; json?: boolean },
+  opts: { to?: string; name?: string[]; apiUrl?: string; json?: boolean },
 ): Promise<void> {
+  const names = perId(fileIds, opts.name, '--name', 'file')
   const { client, roomId } = await buildContext(opts)
   const run = await client.importFiles(provider, {
     projectId: roomId,
     fileIds,
-    fileNames: null,
+    fileNames: names ? Object.fromEntries(fileIds.map((id, i) => [id, names[i]!])) : null,
     destinationFolderPath: joinFolder(opts.to),
   })
   if (opts.json) {

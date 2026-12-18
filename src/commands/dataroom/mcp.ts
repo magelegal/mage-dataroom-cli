@@ -113,6 +113,7 @@ export function buildTools(
           room: { type: 'string', description: ROOM_INPUT_DESCRIPTION },
         },
         required: ['paths'],
+        examples: [{ paths: ['./diligence'] }, { paths: ['./Charter.pdf'], folder: 'Corporate', room: '<id>' }],
       },
       handler: async (args) => {
         const paths = args.paths
@@ -136,6 +137,7 @@ export function buildTools(
           room: { type: 'string', description: ROOM_INPUT_DESCRIPTION },
         },
         required: ['document'],
+        examples: [{ document: 'Corporate/Charter.pdf' }, { document: '<id>', destDir: './review' }],
       },
       handler: async (args) => {
         const target = args.document

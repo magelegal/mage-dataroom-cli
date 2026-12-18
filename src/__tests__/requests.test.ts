@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { requestsAddCommand, requestsCommand } from '../commands/dataroom/requests'
+import { peopleCommand } from '../commands/dataroom/people'
+import { requestsAddCommand, requestsCommand, requestsEditCommand } from '../commands/dataroom/requests'
 import { requestsRespondCommand } from '../commands/dataroom/respond'
 
 const ENV_KEYS = ['MAGE_API_KEY', 'MAGE_ROOM_ID', 'MAGE_API_URL', 'XDG_CONFIG_HOME']
@@ -16,9 +17,14 @@ interface WireItem {
   description: string
   category?: string
   number?: { group: number; row: number }
+  groupNumber?: { group: number; row: number }
+  groupName?: string
+  priority: string
   status: string
   responseText?: string
   fulfilledByDocumentIds: string[]
+  dueDate?: string | null
+  assignedToName?: string | null
 }
 
 interface Call {
@@ -27,6 +33,13 @@ interface Call {
   headers: Record<string, string>
   body?: unknown
 }
+
+const PEOPLE = [
+  { id: 'user-jordan', fullName: 'Jordan Lee', email: 'jordan@example.com', dealTeam: true },
+  { id: 'user-sam', fullName: 'Sam Park', email: 'sam@example.com', dealTeam: true },
+  { id: 'user-sam-2', fullName: 'Sam Park', email: 'spark@example.com', dealTeam: true },
+  { id: 'user-gale', fullName: 'Gale Founder', email: 'gale@example.com', dealTeam: false },
+]
 
 let dir: string
 let calls: Call[]
@@ -41,7 +54,7 @@ function json(body: unknown): Response {
 }
 
 function wireItem(partial: Partial<WireItem> & { id: string }): WireItem {
-  return { description: 'Provide this item', status: 'requested', fulfilledByDocumentIds: [], ...partial }
+  return { description: 'Provide this item', status: 'requested', priority: 'medium', fulfilledByDocumentIds: [], ...partial }
 }
 
 const DOCUMENTS = [
@@ -60,9 +73,9 @@ beforeEach(() => {
   calls = []
   list = [
     wireItem({ id: 'req-plan', title: 'Equity Incentive Plan', category: 'equity-securities', number: { group: 2, row: 1 }, status: 'partial' }),
-    wireItem({ id: 'req-bylaws', title: 'Bylaws', category: 'corporate', number: { group: 1, row: 2 }, status: 'outstanding' }),
-    wireItem({ id: 'req-charter', title: 'Certificate of Incorporation', category: 'corporate-docs', number: { group: 1, row: 1 }, status: 'under_review', fulfilledByDocumentIds: ['doc-charter'] }),
-    wireItem({ id: 'req-loans', description: 'Every loan agreement', category: 'debt-liabilities', number: { group: 3, row: 1 }, status: 'not_applicable' }),
+    wireItem({ id: 'req-bylaws', title: 'Bylaws', category: 'corporate', number: { group: 1, row: 2 }, status: 'outstanding', priority: 'high' }),
+    wireItem({ id: 'req-charter', title: 'Certificate of Incorporation', category: 'corporate-docs', number: { group: 1, row: 1 }, status: 'under_review', priority: 'critical', fulfilledByDocumentIds: ['doc-charter'] }),
+    wireItem({ id: 'req-loans', description: 'Every loan agreement', category: 'debt-liabilities', number: { group: 3, row: 1 }, status: 'not_applicable', priority: 'low' }),
   ]
   globalThis.fetch = (async (url: unknown, init?: { method?: string; headers?: Record<string, string>; body?: unknown }) => {
     const call: Call = { method: init?.method ?? 'GET', url: String(url), headers: init?.headers ?? {}, body: init?.body }
@@ -80,6 +93,11 @@ beforeEach(() => {
     if (path === `${API}/projects/room1/document-requests` && call.method === 'POST') {
       const body = JSON.parse(String(call.body)) as { title: string; description: string; category: string | null }
       return json(wireItem({ id: 'req-new', ...body, category: body.category ?? undefined, number: { group: 1, row: 3 } }))
+    }
+    if (path === `${API}/invitations/projects/room1/collaborators`) return json(PEOPLE)
+    const edit = path.match(/\/projects\/room1\/document-requests\/([^/]+)$/)
+    if (edit && call.method === 'PUT') {
+      return json({ ...list.find((i) => i.id === edit[1])!, ...JSON.parse(String(call.body)) })
     }
     const answer = path.match(/\/projects\/room1\/document-requests\/([^/]+)\/status$/)
     if (answer && call.method === 'PUT') {
@@ -131,17 +149,17 @@ function fulfills(): Call[] {
   return calls.filter((c) => c.method === 'POST' && c.url.endsWith('/fulfill'))
 }
 
-test('mage requests lists every item by section, in list order, with its status in the product words', async () => {
+test('mage requests lists every item by section, in list order, with its priority and status in the product words', async () => {
   await requestsCommand({})
 
   expect(printed().slice(0, 8)).toEqual([
     'Corporate Documents',
-    '  1.1    Certificate of Incorporation  Received (1 document)',
-    '  1.2    Bylaws  Requested',
+    '  1.1    Certificate of Incorporation  Critical  Received (1 document)',
+    '  1.2    Bylaws  High  Requested',
     'Equity & Securities',
-    '  2.1    Equity Incentive Plan  In progress',
+    '  2.1    Equity Incentive Plan  Moderate  In progress',
     'Debt & Liabilities',
-    '  3.1    Every loan agreement  Not applicable',
+    '  3.1    Every loan agreement  Low  Not applicable',
     'Respond to a request with: mage requests respond <request> [files…] [--doc <document>] [--text <text>]',
   ])
   expect(calls[0]!.headers['X-API-Key']).toBe('mk_test')
@@ -150,12 +168,12 @@ test('mage requests lists every item by section, in list order, with its status 
 test('mage requests --json gives the items as an array', async () => {
   await requestsCommand({ json: true })
 
-  const items = JSON.parse(stdout.join('')) as { id: string; number: string; section: string; status: string }[]
-  expect(items.map((i) => [i.number, i.id, i.section, i.status])).toEqual([
-    ['1.1', 'req-charter', 'Corporate Documents', 'Received'],
-    ['1.2', 'req-bylaws', 'Corporate Documents', 'Requested'],
-    ['2.1', 'req-plan', 'Equity & Securities', 'In progress'],
-    ['3.1', 'req-loans', 'Debt & Liabilities', 'Not applicable'],
+  const items = JSON.parse(stdout.join('')) as { id: string; number: string; section: string; priority: string; status: string }[]
+  expect(items.map((i) => [i.number, i.id, i.section, i.priority, i.status])).toEqual([
+    ['1.1', 'req-charter', 'Corporate Documents', 'Critical', 'Received'],
+    ['1.2', 'req-bylaws', 'Corporate Documents', 'High', 'Requested'],
+    ['2.1', 'req-plan', 'Equity & Securities', 'Moderate', 'In progress'],
+    ['3.1', 'req-loans', 'Debt & Liabilities', 'Low', 'Not applicable'],
   ])
 })
 
@@ -251,4 +269,154 @@ test('a response can never mark a Not applicable item Received, and writes nothi
 
 test('a response with neither text nor files is refused', async () => {
   await expect(requestsRespondCommand('1.2', [], {})).rejects.toThrow('A response needs files, documents, text, or any mix.')
+})
+
+test('the host sees the number a group knows each of its requests by', async () => {
+  list.push(wireItem({ id: 'req-buyer', title: 'Buyer charter', category: 'corporate-docs', number: { group: 1, row: 3 }, groupNumber: { group: 1, row: 1 } }))
+
+  await requestsCommand({})
+
+  expect(printed()).toContain("  1.3    Buyer charter  Moderate  Requested · a group's number 1.1")
+})
+
+test("the host sees a group's request by the group's name and number, the way the screen shows it", async () => {
+  list.push(wireItem({ id: 'req-buyer', title: 'Buyer charter', category: 'corporate-docs', number: { group: 1, row: 3 }, groupNumber: { group: 1, row: 1 }, groupName: 'Buyer A' }))
+  list.push(wireItem({ id: 'req-partners', title: 'Partners charter', category: 'corporate-docs', number: { group: 1, row: 4 }, groupNumber: { group: 1, row: 1 }, groupName: 'ExampleCo Partners' }))
+
+  await requestsCommand({})
+
+  expect(printed()).toContain("  1.3    Buyer charter  Moderate  Requested · Buyer A's 1.1")
+  expect(printed()).toContain("  1.4    Partners charter  Moderate  Requested · ExampleCo Partners' 1.1")
+})
+
+test("respond to a number the room's own and a group's request share refuses, naming both, and writes nothing", async () => {
+  list.push(wireItem({ id: 'req-buyer', title: 'Buyer charter', category: 'corporate-docs', number: { group: 1, row: 3 }, groupNumber: { group: 1, row: 1 }, groupName: 'Buyer A' }))
+
+  await expect(requestsRespondCommand('1.1', [], { text: 'Sent.' })).rejects.toThrow(
+    "More than one request has the number 1.1. Use an id instead:\n" +
+      '  req-charter  1.1 Certificate of Incorporation\n' +
+      "  req-buyer  1.3 Buyer charter · Buyer A's 1.1",
+  )
+  expect(calls.some((c) => c.method !== 'GET')).toBe(false)
+})
+
+test('a group responds by its own number, and a number only its group knows reaches that request', async () => {
+  list.push(wireItem({ id: 'req-buyer', title: 'Buyer charter', category: 'corporate-docs', number: { group: 1, row: 3 }, groupNumber: { group: 4, row: 2 } }))
+
+  await requestsRespondCommand('4.2', [], { text: 'Sent.' })
+
+  expect(sent('PUT', '/req-buyer/status')).toEqual([{ responseText: 'Sent.', expected: { responseText: null } }])
+})
+
+test('add files a new item at the priority it is given, and Moderate is the word for medium', async () => {
+  await requestsAddCommand('Board Minutes', { priority: 'critical' })
+  await requestsAddCommand('Stock Ledger', { priority: 'Moderate' })
+
+  expect(sent('POST', '/projects/room1/document-requests').map((body) => body.priority)).toEqual(['critical', 'medium'])
+})
+
+test('add with a priority Mage does not have names the ones it has, and writes nothing', async () => {
+  await expect(requestsAddCommand('Board Minutes', { priority: 'urgent' })).rejects.toThrow(
+    '"urgent" is not a priority. Choose critical, high, moderate or low.',
+  )
+  expect(calls).toEqual([])
+})
+
+test('edit sends only what is named, in the words Mage takes, and prints the request with --json', async () => {
+  await requestsEditCommand('2.1', { priority: 'moderate', due: '2026-12-18', owner: 'jordan lee' })
+  await requestsEditCommand('req-bylaws', {
+    title: 'Amended Bylaws',
+    description: 'Every amendment since formation',
+    section: 'Equity & Securities',
+    status: 'In Progress',
+    text: 'To follow.',
+    requestedOn: '2026-12-01',
+    receivedOn: '2026-12-10',
+    owner: 'SAM@example.com',
+    json: true,
+  })
+
+  expect(sent('PUT', '/document-requests/req-plan')).toEqual([
+    { priority: 'medium', dueDate: '2026-12-18', assignedToUserId: 'user-jordan' },
+  ])
+  expect(sent('PUT', '/document-requests/req-bylaws')).toEqual([
+    {
+      title: 'Amended Bylaws',
+      description: 'Every amendment since formation',
+      category: 'equity-securities',
+      status: 'partial',
+      responseText: 'To follow.',
+      requestedDay: '2026-12-01',
+      receivedDay: '2026-12-10',
+      assignedToUserId: 'user-sam',
+      expected: { responseText: null },
+    },
+  ])
+  expect(strip(stderr.join(''))).toContain('Updated "2.1 Equity Incentive Plan".')
+  const updated = JSON.parse(stdout.join('')) as { title: string; section: string; priority: string; status: string }
+  expect([updated.title, updated.section, updated.priority, updated.status]).toEqual([
+    'Amended Bylaws',
+    'Equity & Securities',
+    'High',
+    'In progress',
+  ])
+})
+
+test('an owner can be named by the id `mage people --json` gives', async () => {
+  await requestsEditCommand('1.2', { owner: 'user-sam-2' })
+
+  expect(sent('PUT', '/document-requests/req-bylaws')).toEqual([{ assignedToUserId: 'user-sam-2' }])
+})
+
+test('mage people lists the deal team, who can own a request, apart from the rest, and --json gives their ids', async () => {
+  await peopleCommand({})
+  const shown = printed()
+  stdout = []
+  await peopleCommand({ json: true })
+
+  expect(shown).toEqual([
+    'Deal team',
+    '  Jordan Lee  jordan@example.com',
+    '  Sam Park  sam@example.com',
+    '  Sam Park  spark@example.com',
+    'Data room only',
+    '  Gale Founder  gale@example.com',
+  ])
+  expect(JSON.parse(stdout.join(''))).toEqual(PEOPLE)
+})
+
+test('edit clears a date or the owner with none, and the written response with an empty text', async () => {
+  await requestsEditCommand('1.2', { due: 'none', receivedOn: 'none', owner: 'none', text: '' })
+
+  expect(sent('PUT', '/document-requests/req-bylaws')).toEqual([
+    { dueDate: null, receivedDay: null, assignedToUserId: '', responseText: '', expected: { responseText: null } },
+  ])
+  expect(calls.some((c) => c.url.endsWith('/collaborators'))).toBe(false)
+})
+
+test('an owner who is unknown, outside the team or one of two with the name is refused with the choices, and nothing is written', async () => {
+  const team = '  Jordan Lee  jordan@example.com\n  Sam Park  sam@example.com\n  Sam Park  spark@example.com'
+  const choices = (name: string) => `"${name}" can't own a request in this deal. Choose one of:\n${team}`
+
+  await expect(requestsEditCommand('1.2', { owner: 'Jordan' })).rejects.toThrow(choices('Jordan'))
+  await expect(requestsEditCommand('1.2', { owner: 'Gale Founder' })).rejects.toThrow(choices('Gale Founder'))
+  await expect(requestsEditCommand('1.2', { owner: 'Sam Park' })).rejects.toThrow(
+    'More than one person is named "Sam Park". Use an email instead:\n  Sam Park  sam@example.com\n  Sam Park  spark@example.com',
+  )
+  expect(calls.some((c) => c.method !== 'GET')).toBe(false)
+})
+
+test.each([
+  [{}, 'Nothing to change. Pass --title,'],
+  [{ title: ' ' }, 'A request needs a title.'],
+  [{ section: '' }, 'Name the section to move the request to.'],
+  [{ owner: '' }, 'Name the owner, or write none for no owner.'],
+  [{ priority: 'urgent' }, '"urgent" is not a priority. Choose critical, high, moderate or low.'],
+  [{ status: 'done' }, '"done" is not a status. Choose requested, outstanding, "in progress", "under review", received or "not applicable".'],
+  [{ due: 'Friday' }, '"Friday" is not a date. Write it like 2026-12-18, or write none to clear it.'],
+  [{ due: '2026-02-30' }, '"2026-02-30" is not a date.'],
+  [{ requestedOn: 'none' }, '"none" is not a date. Write it like 2026-12-18.'],
+])('edit with %p says what would be accepted, and sends nothing', async (edits, message) => {
+  await expect(requestsEditCommand('1.2', edits)).rejects.toThrow(message)
+  expect(calls).toEqual([])
 })

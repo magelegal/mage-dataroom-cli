@@ -31,6 +31,35 @@ export interface FolderResult {
   message: string
 }
 
+/** How to take a delete back: the id `undoDelete` takes, what it deleted, and how long the undo works. */
+export interface Undoable {
+  deletionId: string
+  documentCount: number
+  undoForSeconds: number
+}
+
+/** What a delete did. `keptDocumentIds` names a document that stays because a copy of it stood elsewhere. */
+export type Deleted = Partial<Undoable> & { keptDocumentIds?: string[] }
+
+/** What an undo put back. */
+export interface Undone {
+  deletionId: string
+  status: string
+  documentCount: number
+  folderCount: number
+}
+
+interface WireDeleted {
+  deletion?: { deletionId: string; requestedCount: number; undoCapSeconds: number } | null
+  keptDocumentIds?: string[]
+}
+
+/** What the API tells a caller whose folder still holds documents; each surface says it in its own terms. */
+export const FORCE_HINT = 'Use force=true to delete anyway.'
+
+const UNDO_CLOSED = 'undo_window_closed'
+export const TOO_LATE_TO_UNDO = 'Too late to undo. This delete is final, or it was already undone.'
+
 /** A deal, whose data room the CLI uploads into. */
 export interface Room {
   id: string
@@ -74,24 +103,48 @@ export interface DocUploadPart {
 /** How an item on the Request List stands, in the words the product uses. */
 export type RequestStatusLabel = 'Requested' | 'In progress' | 'Received' | 'Not applicable'
 
+/** How urgent a request is, in the words the product uses. */
+export type RequestPriorityLabel = 'Critical' | 'High' | 'Moderate' | 'Low'
+
 /** One item on the deal's Request List, as the CLI shows it. */
 export interface RequestItem {
   id: string
   number: string | null
+  groupNumber: string | null
+  groupName: string | null
   title: string
+  description: string
   section: string
   category: string | null
+  priority: RequestPriorityLabel
   status: RequestStatusLabel
   response: string | null
   resolution: 'will_not_produce' | 'to_be_provided_at_closing' | null
   documentIds: string[]
+  requestedDay: string | null
+  dueDate: string | null
+  receivedDay: string | null
+  owner: string | null
+  ownerId: string | null
 }
 
-/** A new Request List item: its title, and optionally its section and what it asks for. */
+/** A new Request List item: its title, and optionally its section, its priority and what it asks for. */
 export interface NewRequestItem {
   title: string
   description?: string
   category?: string | null
+  priority?: string
+}
+
+/** The fields of a request to change, as the API takes them; a field left out stays as it is. */
+export type RequestChanges = Record<string, unknown>
+
+/** Someone in the room, and whether they are on the team that can own a request. */
+export interface RoomPerson {
+  id: string
+  fullName: string
+  email: string
+  dealTeam: boolean
 }
 
 interface WireRequest {
@@ -100,10 +153,18 @@ interface WireRequest {
   description: string
   category?: string | null
   number?: { group: number; row: number } | null
+  groupNumber?: { group: number; row: number } | null
+  groupName?: string | null
+  priority: string
   status: string
   responseText?: string | null
   resolution?: string | null
   fulfilledByDocumentIds?: string[] | null
+  requestedDay?: string | null
+  dueDate?: string | null
+  receivedDay?: string | null
+  assignedToUserId?: string | null
+  assignedToName?: string | null
 }
 
 interface WireDocument {
@@ -149,6 +210,13 @@ const STATUS_LABELS: Record<string, RequestStatusLabel> = {
   not_applicable: 'Not applicable',
 }
 
+const PRIORITY_LABELS: Record<string, RequestPriorityLabel> = {
+  critical: 'Critical',
+  high: 'High',
+  medium: 'Moderate',
+  low: 'Low',
+}
+
 const SECTION_NAMES: Record<string, string> = {
   'corporate-docs': 'Corporate Documents',
   'equity-securities': 'Equity & Securities',
@@ -191,15 +259,30 @@ function toRequestItem(r: WireRequest): RequestItem {
   return {
     id: r.id,
     number: r.number ? `${r.number.group}.${r.number.row}` : null,
+    groupNumber: r.groupNumber ? `${r.groupNumber.group}.${r.groupNumber.row}` : null,
+    groupName: r.groupName ?? null,
     title: r.title || r.description,
+    description: r.description,
     section: sectionName(r.category),
     category: r.category ?? null,
+    priority: PRIORITY_LABELS[r.priority] ?? 'Moderate',
     status: STATUS_LABELS[r.status] ?? 'Requested',
     response: r.responseText ?? null,
     resolution:
       r.resolution === 'will_not_produce' || r.resolution === 'to_be_provided_at_closing' ? r.resolution : null,
     documentIds: r.fulfilledByDocumentIds ?? [],
+    requestedDay: r.requestedDay ?? null,
+    dueDate: r.dueDate ?? null,
+    receivedDay: r.receivedDay ?? null,
+    owner: r.assignedToName ?? null,
+    ownerId: r.assignedToUserId ?? null,
   }
+}
+
+function undoableOf(answer: WireDeleted | undefined): Partial<Undoable> {
+  const run = answer?.deletion
+  if (!run) return {}
+  return { deletionId: run.deletionId, documentCount: run.requestedCount, undoForSeconds: run.undoCapSeconds }
 }
 
 function toDocument(d: WireDocument): DocumentSummary {
@@ -445,12 +528,39 @@ export class MageClient {
     return this.request<FolderResult>('POST', `/projects/${roomId}/folders`, { json: { path: folderPath } })
   }
 
-  deleteFolder(roomId: string, folderPath: string): Promise<FolderResult> {
-    return this.request<FolderResult>('DELETE', `/projects/${roomId}/folders?path=${encodeURIComponent(folderPath)}`)
+  async deleteFolder(roomId: string, folderPath: string, withDocuments = false): Promise<FolderResult & Deleted> {
+    const { success, path, message, ...rest } = await this.request<FolderResult & WireDeleted>(
+      'DELETE',
+      withQuery(`/projects/${segment(roomId)}/folders`, { path: folderPath, force: withDocuments ? 'true' : undefined }),
+    )
+    return { success, path, message, ...undoableOf(rest) }
   }
 
-  async deleteDocument(documentId: string): Promise<void> {
-    await this.request<unknown>('DELETE', `/documents/${documentId}`)
+  async deleteDocument(documentId: string): Promise<Deleted> {
+    const answer = await this.request<WireDeleted | undefined>('DELETE', `/documents/${segment(documentId)}`)
+    const kept = answer?.keptDocumentIds ?? []
+    return { ...undoableOf(answer), ...(kept.length > 0 ? { keptDocumentIds: kept } : {}) }
+  }
+
+  async undoDelete(roomId: string, deletionId: string): Promise<Undone> {
+    try {
+      const { totalDocumentCount, ...undone } = await this.request<Undone & { totalDocumentCount: number }>(
+        'POST',
+        `/projects/${segment(roomId)}/deletions/${segment(deletionId)}/undo`,
+      )
+      return { ...undone, documentCount: totalDocumentCount }
+    } catch (err) {
+      if (err instanceof ApiError && err.detail === UNDO_CLOSED) throw new ApiError(err.status, TOO_LATE_TO_UNDO)
+      throw err
+    }
+  }
+
+  async folderDocumentCounts(roomId: string): Promise<Record<string, number>> {
+    const { documentCounts } = await this.request<{ documentCounts: Record<string, number> }>(
+      'GET',
+      `/projects/${segment(roomId)}/folders`,
+    )
+    return documentCounts
   }
 
   async listRequests(roomId: string): Promise<RequestItem[]> {
@@ -480,6 +590,7 @@ export class MageClient {
         title: item.title,
         description: item.description || item.title,
         category: item.category ?? null,
+        ...(item.priority ? { priority: item.priority } : {}),
         practiceGroup: 'corporate',
         requestedByName: '',
         requestDirection: 'internal',
@@ -487,6 +598,10 @@ export class MageClient {
       },
     })
     return toRequestItem(created)
+  }
+
+  async changeRequest(roomId: string, requestId: string, changes: RequestChanges): Promise<RequestItem> {
+    return toRequestItem(await this.editRequest(roomId, requestId, changes))
   }
 
   async respondToRequest(
@@ -567,7 +682,10 @@ export class MageClient {
     )
   }
 
-  addRequest(roomId: string, item: { title: string; description: string; category: string | null }): Promise<RouteRow> {
+  addRequest(
+    roomId: string,
+    item: { title: string; description: string; category: string | null; priority?: string },
+  ): Promise<RouteRow> {
     return this.request('POST', `/projects/${segment(roomId)}/document-requests`, {
       json: { ...item, practiceGroup: 'corporate', requestedByName: '', requestDirection: 'internal', requestedFrom: '' },
     })
@@ -583,6 +701,14 @@ export class MageClient {
     return this.request('PUT', `/projects/${segment(roomId)}/document-requests/${segment(requestId)}/status`, {
       json: { responseText: text, ...(received ? { status: 'received' } : {}) },
     })
+  }
+
+  editRequest(roomId: string, requestId: string, changes: RequestChanges): Promise<WireRequest> {
+    return this.request('PUT', `/projects/${segment(roomId)}/document-requests/${segment(requestId)}`, { json: changes })
+  }
+
+  listPeople(roomId: string): Promise<RoomPerson[]> {
+    return this.request('GET', `/invitations/projects/${segment(roomId)}/collaborators`)
   }
 
   searchSource(provider: string, search: { query: string; kinds?: string; cursor?: string }): Promise<SourceSearch> {

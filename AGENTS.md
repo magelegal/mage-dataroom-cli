@@ -28,6 +28,15 @@ render under the "Data room:" help group. If the diligence platform ever grows a
 surface it gets `src/commands/diligence` and its own help group. Shared seams (`client`,
 `config`, `session`, `output`, `prompt`) stay product-neutral.
 
+## One set of capabilities
+
+Whatever a person can do with a `mage` command, an agent can do with an MCP tool, and the
+reverse. So a change to one side is a change to both: the command in `src/program.ts`, the
+tool, its inputs, and what each of them returns. `src/__tests__/parity.guard.test.ts`
+enforces it: it pairs every tool with its command and every input with its option, and fails
+naming what is missing and on which side. The few things with no counterpart are listed
+there, each with its reason.
+
 ## Development
 
 ```bash

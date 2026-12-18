@@ -84,20 +84,37 @@ async function fetchToFile(client: MageClient, item: DownloadItem, destRoot: str
   await pipeline(Readable.fromWeb(res.body as import('node:stream/web').ReadableStream), createWriteStream(target))
 }
 
+async function printLink(client: MageClient, doc: DocumentSummary, json: boolean): Promise<void> {
+  try {
+    const link = await client.getDocumentUrl(doc.id)
+    if (json) output.printJson(link)
+    else output.out(link.url)
+  } catch (err) {
+    throw friendlyDownloadError(err) ?? err
+  }
+}
+
 /**
  * `mage download [target] [dest]` — the inverse of `upload`.
  *
  * No target: the whole room, mirrored into `./<room-name>/`. A folder target
  * uses the same prefix semantics as `ls` and recurses. Anything else resolves
  * like `rm`'s target (id, name, or folder/name) and downloads one file.
+ * `--link` prints a short-lived link to one document and saves nothing.
  */
 export async function downloadCommand(
   target: string | undefined,
   dest: string | undefined,
-  opts: { apiUrl?: string; json?: boolean },
+  opts: { link?: boolean; apiUrl?: string; json?: boolean },
 ): Promise<void> {
+  if (opts.link && !target) throw new CliError('Name one document to get its link.')
+  if (opts.link && dest) throw new CliError('--link saves nothing. Leave out the destination.')
   const { client, roomId, roomName } = await buildContext(opts)
   const docs = await client.listDocuments(roomId)
+  if (opts.link) {
+    await printLink(client, resolveDocument(docs, target!), Boolean(opts.json))
+    return
+  }
 
   let selected: DocumentSummary[]
   let defaultDest: string

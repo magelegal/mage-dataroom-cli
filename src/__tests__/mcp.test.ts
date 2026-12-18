@@ -3,12 +3,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os'
 import { PassThrough } from 'node:stream'
 import { join, resolve as resolvePath, sep } from 'node:path'
-import { type DocumentSummary, MageClient } from '../client'
+import { type DocumentSummary, FORCE_HINT, MageClient } from '../client'
 import type { RunContext } from '../context'
 import { McpServer, type McpTool } from '../mcp'
 import { buildTools } from '../commands/dataroom/mcp'
 import { NO_ROOM_GIVEN } from '../tools/schemas'
-import { NO_ANSWER, ONE_ANSWER } from '../tools/shared'
+import { INCLUDE_DOCUMENTS_HINT, NO_ANSWER, NO_CHANGE, ONE_ANSWER } from '../tools/shared'
 import { isRelayPinned, resetRelayPin } from '../commands/dataroom/transport'
 
 const ECHO_TOOL: McpTool = {
@@ -76,6 +76,8 @@ test('tools/list tells the client which data room tools only read', async () => 
   const hints = Object.fromEntries(tools.map((t) => [t.name, t.annotations]))
   expect(hints.list_documents).toEqual({ readOnlyHint: true, openWorldHint: false })
   expect(hints.list_requests).toEqual({ readOnlyHint: true, openWorldHint: false })
+  expect(hints.list_people).toEqual({ readOnlyHint: true, openWorldHint: false })
+  expect(hints.update_request).toEqual({ readOnlyHint: false, destructiveHint: true, openWorldHint: false })
   expect(hints.search_source).toEqual({ readOnlyHint: true, openWorldHint: true })
   expect(hints.import_folders).toEqual({ readOnlyHint: false, destructiveHint: false, openWorldHint: true })
   expect(hints.upload_documents).toEqual({ readOnlyHint: false, destructiveHint: false, openWorldHint: true })
@@ -149,6 +151,91 @@ test('an agent reads a page of the Request List, files a request, and answers by
       ).rejects.toThrow(ONE_ANSWER)
       await expect(toolByName(tools, 'respond_to_request').handler({ request: 'req-1' })).rejects.toThrow(NO_ANSWER)
       expect(calls).toHaveLength(4)
+    },
+  )
+})
+
+test('an agent files a request with a priority, reads it back, and sends none when the person gave none', async () => {
+  const filed: Record<string, unknown>[] = []
+  await withRoutes(
+    (call) => {
+      if (call.method === 'GET') return Response.json({ requests: filed, total: filed.length })
+      const sent = JSON.parse(String(call.body)) as Record<string, unknown>
+      const row = { ...WIRE_REQUEST, id: `req-${filed.length + 1}`, priority: 'medium', ...sent }
+      filed.push(row)
+      return Response.json(row)
+    },
+    async (tools, calls) => {
+      const create = toolByName(tools, 'create_request')
+      const urgent = (await create.handler({ title: 'Board Minutes', priority: 'high' })) as Record<string, unknown>
+      const plain = (await create.handler({ title: 'Stock Ledger' })) as Record<string, unknown>
+      const listed = (await toolByName(tools, 'list_requests').handler({})) as { requests: Record<string, unknown>[] }
+
+      expect(JSON.parse(String(calls[0]!.body))).toHaveProperty('priority', 'high')
+      expect(JSON.parse(String(calls[1]!.body))).not.toHaveProperty('priority')
+      expect([urgent.priority, plain.priority]).toEqual(['high', 'medium'])
+      expect(listed.requests.map((r) => [r.title, r.priority])).toEqual([
+        ['Board Minutes', 'high'],
+        ['Stock Ledger', 'medium'],
+      ])
+    },
+  )
+})
+
+test('an agent finds a person, edits only what it names on a request, and clears what it sends null', async () => {
+  await withRoutes(
+    (call) => {
+      if (call.url.endsWith('/invitations/projects/room-1/collaborators')) {
+        return Response.json([
+          { id: 'user-jordan', fullName: 'Jordan Lee', email: 'jordan@example.com', dealTeam: true, projectRole: 'project-member' },
+        ])
+      }
+      const sent = JSON.parse(String(call.body)) as Record<string, unknown>
+      return Response.json({ ...WIRE_REQUEST, ...sent, assignedToName: 'Jordan Lee' })
+    },
+    async (tools, calls) => {
+      const listed = await toolByName(tools, 'list_people').handler({})
+      const update = toolByName(tools, 'update_request')
+      const edited = (await update.handler({
+        request: 'req-1',
+        priority: 'critical',
+        dueDate: '2026-12-18',
+        assignedToUserId: 'user-jordan',
+      })) as Record<string, unknown>
+      await update.handler({
+        room: 'room-2',
+        request: 'req-1',
+        dueDate: null,
+        receivedDay: null,
+        responseText: null,
+        assignedToUserId: null,
+      })
+
+      expect(listed).toEqual({
+        people: [{ id: 'user-jordan', fullName: 'Jordan Lee', email: 'jordan@example.com', dealTeam: true }],
+      })
+      expect([calls[1]!.method, calls[1]!.url]).toEqual([
+        'PUT',
+        `${API}/api/v1/projects/room-1/document-requests/req-1`,
+      ])
+      expect(JSON.parse(String(calls[1]!.body))).toEqual({
+        priority: 'critical',
+        dueDate: '2026-12-18',
+        assignedToUserId: 'user-jordan',
+      })
+      expect([edited.priority, edited.dueDate, edited.assignedToName]).toEqual(['critical', '2026-12-18', 'Jordan Lee'])
+      expect(calls[2]!.url).toBe(`${API}/api/v1/projects/room-2/document-requests/req-1`)
+      expect(JSON.parse(String(calls[2]!.body))).toEqual({
+        dueDate: null,
+        receivedDay: null,
+        responseText: '',
+        assignedToUserId: '',
+      })
+      await expect(update.handler({ request: 'req-1' })).rejects.toThrow(NO_CHANGE)
+      await expect(update.handler({ request: 'req-1', priority: 'low', requestedDay: null })).rejects.toThrow(
+        '`requestedDay` can be changed but not cleared.',
+      )
+      expect(calls).toHaveLength(3)
     },
   )
 })
@@ -738,9 +825,53 @@ test('with no folder named, an agent downloads into the current folder only when
   })
 })
 
-test('an agent cannot delete: no tool removes a document or a folder', () => {
-  const names = buildTools({}, async () => stubContext()).map((t) => t.name)
-  expect(names.filter((name) => /(^|_)(delete|remove|rm|trash|purge)(_|$)/.test(name))).toEqual([])
+test('an agent deletes one thing per call, a folder with its documents only when told to, and can undo it', async () => {
+  const run = { deletionId: 'del-1', requestedCount: 3, undoCapSeconds: 600, undoWindowSeconds: 20 }
+  await withRoutes(
+    (call) => {
+      const path = call.url.replace(`${API}/api/v1`, '')
+      if (path === '/documents/doc-1') return Response.json({ deletion: null, keptDocumentIds: ['doc-1'] })
+      if (path === '/projects/room-1/folders?path=Legal') {
+        return Response.json({ detail: `Folder 'Legal' contains 3 document(s). ${FORCE_HINT}` }, { status: 400 })
+      }
+      if (path === '/projects/room-1/folders?path=Legal&force=true') {
+        return Response.json({ success: true, path: 'Legal', message: 'Deleting', deletion: run })
+      }
+      if (path === '/projects/room-1/deletions/del-1/undo') {
+        return Response.json({
+          deletionId: 'del-1',
+          status: 'undone',
+          documentCount: 0,
+          folderCount: 1,
+          totalDocumentCount: 3,
+        })
+      }
+      throw new Error(`unrouted fetch: ${call.method} ${call.url}`)
+    },
+    async (tools, calls) => {
+      const folder = toolByName(tools, 'delete_folder')
+      const kept = await toolByName(tools, 'delete_document').handler({ document_id: 'doc-1' })
+      await expect(folder.handler({ folderPath: 'Legal', includeDocuments: false })).rejects.toThrow(
+        `Folder 'Legal' contains 3 document(s). ${INCLUDE_DOCUMENTS_HINT}`,
+      )
+      const deleted = await folder.handler({ folderPath: '/Legal/', includeDocuments: true })
+      const undone = await toolByName(tools, 'undo_delete').handler({ deletion_id: 'del-1' })
+
+      expect(kept).toEqual({ keptDocumentIds: ['doc-1'] })
+      expect(deleted).toEqual({
+        path: 'Legal',
+        message: 'Deleting',
+        deletionId: 'del-1',
+        documentCount: 3,
+        undoForSeconds: 600,
+      })
+      expect(undone).toEqual({ deletionId: 'del-1', status: 'undone', documentCount: 3, folderCount: 1 })
+      expect(calls.map((c) => c.method)).toEqual(['DELETE', 'DELETE', 'DELETE', 'POST'])
+      for (const name of ['delete_document', 'delete_folder']) {
+        expect(toolByName(tools, name).annotations).toMatchObject({ destructiveHint: true, readOnlyHint: false })
+      }
+    },
+  )
 })
 
 test('the server shakes hands and lists its tools when no key resolves, and a call says why', async () => {

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MageClient } from '../client'
 import { buildTools } from '../commands/dataroom/mcp'
-import { importFoldersCommand, importsCommand } from '../commands/dataroom/imports'
+import { importFilesCommand, importFoldersCommand, importsCommand } from '../commands/dataroom/imports'
 import { McpServer } from '../mcp'
 import { setJsonMode } from '../output'
 import shared from '../tool-schemas.json'
@@ -65,6 +65,9 @@ beforeEach(() => {
       const { folderId } = JSON.parse(String(call.body)) as { folderId: string }
       if (folderId === 'fld-locked') return Response.json({ detail: 'This folder is a site. Open it and import a library.' }, { status: 400 })
       return Response.json({ workflowId: 'imp-1', fileCount: 214, message: 'Import started' })
+    }
+    if (path === '/api/v1/data-room/import-by-slug/sharepoint/files') {
+      return Response.json({ workflowId: 'imp-2', fileCount: 2, message: 'Import started' })
     }
     if (path === '/api/v1/data-room/imports') {
       return Response.json({
@@ -189,4 +192,24 @@ test('`mage import folders` starts one import per folder id, and `mage imports <
   setJsonMode(true)
   const asJson = await printed(() => importsCommand(undefined, { json: true }))
   expect(JSON.parse(asJson).items[0].workflowId).toBe('imp-1')
+})
+
+test('`mage import` names each folder and file it copies, one value per id, as the tools do', async () => {
+  await printed(() =>
+    importFoldersCommand('sharepoint', ['fld-7', 'fld-8'], { path: ['/ExampleCo/Diligence', '/ExampleCo/Tax'], name: ['Diligence', 'Tax'] }),
+  )
+  await printed(() => importFilesCommand('sharepoint', ['file-1', 'file-2'], { name: ['Lease.pdf', 'Model.xlsm'] }))
+
+  const sent = calls.filter((c) => c.method === 'POST').map((c) => JSON.parse(String(c.body)) as Record<string, unknown>)
+  expect(sent.slice(0, 2).map((body) => [body.folderId, body.folderPath, body.folderName])).toEqual([
+    ['fld-7', '/ExampleCo/Diligence', 'Diligence'],
+    ['fld-8', '/ExampleCo/Tax', 'Tax'],
+  ])
+  expect(sent[2]!.fileNames).toEqual({ 'file-1': 'Lease.pdf', 'file-2': 'Model.xlsm' })
+
+  calls = []
+  await expect(importFoldersCommand('sharepoint', ['fld-7', 'fld-8'], { path: ['/ExampleCo/Diligence'] })).rejects.toThrow(
+    'Give one --path for each folder id, in the same order: 2 here, not 1.',
+  )
+  expect(calls).toEqual([])
 })

@@ -2,14 +2,14 @@ import readline from 'node:readline'
 import { CliError } from './context'
 
 /**
- * Block a destructive action until confirmed. With `--yes`, proceed silently.
+ * Block a destructive action until confirmed. With `-f`, proceed silently.
  * In a non-interactive shell (no TTY) we refuse rather than hang or guess — the
- * caller must pass `--yes`, which is the headless/agent path.
+ * caller must pass `-f`, which is the headless/agent path.
  */
 export async function confirm(message: string, assumeYes: boolean | undefined): Promise<void> {
   if (assumeYes) return
   if (!process.stdin.isTTY) {
-    throw new CliError(`${message}\nRefusing in a non-interactive shell. Re-run with --yes to confirm.`)
+    throw new CliError(`${message}\nRefusing in a non-interactive shell. Run it again with -f to confirm.`)
   }
   const rl = readline.createInterface({ input: process.stdin, output: process.stderr })
   const answer = await new Promise<string>((resolve) => rl.question(`${message} [y/N] `, resolve))

@@ -43,6 +43,11 @@ export function withOptionalRoom(schema: JsonSchema): JsonSchema {
   }
 }
 
+/** Whether a shared tool's input takes null, which clears the field it names. */
+export function canBeNull(name: string, input: string): boolean {
+  return [SHARED_TOOLS[name]?.inputSchema.properties?.[input]?.type].flat().includes('null')
+}
+
 /** Refuse a call missing an input its schema requires, naming it. */
 export function requireInputs(name: string, args: Record<string, unknown>): void {
   for (const field of servedSchema(name).required ?? []) {

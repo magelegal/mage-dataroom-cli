@@ -83,6 +83,7 @@ mage upload ./data-room
 | `mage requests add <title> [--section <name>] [--description <text>] [--priority <priority>]` | Add a request to the Request List |
 | `mage requests edit <request> [--title <title>] [--description <text>] [--section <name>] [--priority <priority>] [--status <status>] [--text <text>] [--due <date>] [--requested-on <date>] [--received-on <date>] [--owner <person>]` | Change a request on the Request List. Only what you name changes |
 | `mage requests respond <request> [files…] [--doc <document>…] [--text <text>] [--received] [--to <folder>]` | Respond to a request with new files, documents already in the data room, text, or any mix |
+| `mage requests rm <request…> [-f]` | Delete requests for good. Documents linked to them stay in the room; `-f` doesn't ask first |
 | `mage download [target] [dest] [--link]` | Download the data room, a folder, or one document, mirroring the folder structure. `--link` prints a short-lived link to one document instead |
 | `mage mkdir <folder>` | Create an empty folder |
 | `mage rm <target…> [-r] [-f]` | Delete documents. `-r` deletes folders too, with everything in them; `-f` doesn't ask first |
@@ -135,11 +136,12 @@ mage requests edit 2.3 --due none                        # clear the due date
 mage requests respond 2.3 ./minutes --to "Corporate"     # upload files and link them
 mage requests respond 2.3 --doc "Corporate/charter.pdf"  # link a document already in the data room
 mage requests respond 2.4 --text "The company has no debt." --received
+mage requests rm 2.3                                     # delete a request for good
 ```
 
 Name a request by its number or id. Name a document by its id, name, or folder/name, as `rm` and `download` do.
 
-A group outside the room's team numbers its own requests from 1.1. The room's team sees the room's number and, beside it, the group's name and number, such as `Buyer A's 1.1`. When a number matches more than one request, `requests edit` and `requests respond` list them with their ids and change nothing; use an id instead.
+A group outside the room's team numbers its own requests from 1.1. The room's team sees the room's number and, beside it, the group's name and number, such as `Buyer A's 1.1`. When a number matches more than one request, `requests edit`, `requests respond` and `requests rm` list them with their ids and change nothing; use an id instead.
 
 `requests add` files the new request under the section you name, as `mage requests` shows it, and Mage numbers it there. A section name the list doesn't have starts a new section. Without `--priority` the request is Moderate.
 
@@ -147,7 +149,9 @@ A group outside the room's team numbers its own requests from 1.1. The room's te
 
 `requests respond` responds to a request with text, files, or both. The CLI uploads and links the files, which marks the request Received. Each `--doc` links a document already in the data room, which also marks the request Received. Text replaces the earlier written response without changing the status. Add `--received` when the text answers the request.
 
-Adding, editing and responding need a key that can upload and organize; keys made by `mage login` can.
+`requests rm` deletes requests, and you can't undo it: their written responses and comments go too. Documents linked to them stay in the data room. It asks first; `-f` doesn't ask, which a non-interactive shell (an agent or CI) needs. If one of the requests you name isn't on the list, nothing is deleted.
+
+Adding, editing and responding need a key that can upload and organize. Deleting also needs a key that can delete. Keys made by `mage login` can do both.
 
 ### Download
 
@@ -263,16 +267,16 @@ The same key drives the whole data room: `mage ls --json` to read the current st
 
 Tools:
 
-- **The room:** `list_rooms`, `list_documents`, `create_folder`, `get_download_url`, `delete_document`, `delete_folder`, `undo_delete`, `list_requests`, `create_request`, `update_request`, `respond_to_request`, `list_people`.
+- **The room:** `list_rooms`, `list_documents`, `create_folder`, `get_download_url`, `delete_document`, `delete_folder`, `undo_delete`, `list_requests`, `create_request`, `update_request`, `delete_request`, `respond_to_request`, `list_people`.
 - **Connected accounts:** `search_source`, `browse_source`, `connect_source`, `import_folders`, `import_files`, `list_imports`, `get_import`.
 - **This machine's files:** `upload_documents` (files or whole directories) and `download_document` (needs a key that can download).
 - **Reads:** `query`, one SQL `SELECT` over every room the key can open, as `mage query` asks it. It takes only `sql`, so it names its rooms in its own `WHERE`, never from `MAGE_ROOM_ID`.
 
-Every command has a tool that does the same, except the ones that sign in, choose a deal or start the server. Each tool takes the same inputs as the same tool on Mage's remote MCP server, so a prompt or script works against either. Every room tool takes an optional `room`, a room's id from `list_rooms`; leave it out for the deal chosen with `mage use` or `MAGE_ROOM_ID`. `respond_to_request` links documents by id (from `list_documents`, or the ids `upload_documents` returns) or writes a response, one of the two per call. `update_request` changes a request's wording, category, priority, status, dates, owner or written response, and only the fields it is sent; `list_people` gives the ids an owner is named by. `respond_to_request` no longer uploads files or finds documents by name. An agent deletes only with a key that can delete: a key made in Settings, API keys, needs **Delete** ticked, and a key made by `mage login` can. `delete_folder` refuses a folder that holds documents unless `includeDocuments` is true, and `undo_delete` puts deleted documents back for a short time. An agent can't upload from, or download into, a hidden folder (`~/.ssh`, a `.env` file) or the CLI's settings folder, and a folder it uploads goes without its hidden files; `mage upload` typed by a person is unchanged. `download_document` never replaces a file already on this machine or writes through a link: it refuses instead.
+Every command has a tool that does the same, except the ones that sign in, choose a deal or start the server. Each tool takes the same inputs as the same tool on Mage's remote MCP server, so a prompt or script works against either. Every room tool takes an optional `room`, a room's id from `list_rooms`; leave it out for the deal chosen with `mage use` or `MAGE_ROOM_ID`. `respond_to_request` links documents by id (from `list_documents`, or the ids `upload_documents` returns) or writes a response, one of the two per call. `update_request` changes a request's wording, category, priority, status, dates, owner or written response, and only the fields it is sent; `list_people` gives the ids an owner is named by. `respond_to_request` no longer uploads files or finds documents by name. An agent deletes only with a key that can delete: a key made in Settings, API keys, needs **Delete** ticked, and a key made by `mage login` can. `delete_folder` refuses a folder that holds documents unless `includeDocuments` is true, and `undo_delete` puts deleted documents back for a short time. A deleted request can't be put back. An agent can't upload from, or download into, a hidden folder (`~/.ssh`, a `.env` file) or the CLI's settings folder, and a folder it uploads goes without its hidden files; `mage upload` typed by a person is unchanged. `download_document` never replaces a file already on this machine or writes through a link: it refuses instead.
 
 ## What a key can and cannot do
 
-A key acts as the person who made it, **on their deals only**: it reaches exactly the deals that person can open, checked on every request, so taking someone off a deal takes their keys off it too. A key can view unless it was made without View; such a key can create rooms and invite people but opens nothing. When it is made, a key can also be allowed to download, to upload and organize (make folders, add requests to the Request List, edit them and respond to them), to delete documents and folders, and to import from the accounts its maker connected to Mage. Keys made by `mage login` ask for all of these; where Mage doesn't offer importing to keys yet, the key is made without it. A key made before importing was offered can't import: run `mage login` again for one that can. A key can't change deal settings, people or sharing, and can't make another key. Revoking a key under **Settings, API keys** stops it at once.
+A key acts as the person who made it, **on their deals only**: it reaches exactly the deals that person can open, checked on every request, so taking someone off a deal takes their keys off it too. A key can view unless it was made without View; such a key can create rooms and invite people but opens nothing. When it is made, a key can also be allowed to download, to upload and organize (make folders, add requests to the Request List, edit them and respond to them), to delete documents, folders and requests, and to import from the accounts its maker connected to Mage. Keys made by `mage login` ask for all of these; where Mage doesn't offer importing to keys yet, the key is made without it. A key made before importing was offered can't import: run `mage login` again for one that can. A key can't change deal settings, people or sharing, and can't make another key. Revoking a key under **Settings, API keys** stops it at once.
 
 ## Security
 

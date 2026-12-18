@@ -3,6 +3,7 @@ import { basename, dirname, join, resolve as resolvePath, sep } from 'node:path'
 import { configDir } from '../../config'
 import { CliError } from '../../context'
 import { McpServer, type McpTool } from '../../mcp'
+import { LINK_UPLOADS, withNote } from '../../tools/notes'
 import { ROOM_INPUT_DESCRIPTION, roomOf } from '../../tools/schemas'
 import { type KeyRoom, sharedTools } from '../../tools/shared'
 import { cliVersion } from '../../version'
@@ -98,18 +99,19 @@ export function buildTools(
     ...sharedTools(context),
     {
       name: 'upload_documents',
-      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      title: 'Upload documents',
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
       description:
-        "Upload local files or whole directories into the data room, mirroring directory structure. Optionally place them in a folder. Running it again uploads the files again: a file the room already holds becomes a copy of it, read once, in the folder it was sent to. Hidden files and folders, and the CLI's settings folder, are refused, and a folder's hidden entries are skipped. Returns each file's new document id, which respond_to_request takes to link it to a request.",
+        "Uploads files or whole folders from this computer into a room, keeping their folder structure. Uploading a file the room already holds adds a copy of it, read once, in the folder it was sent to. Hidden files and folders, and the folder that holds Mage's own settings, are refused, and a folder's hidden entries are skipped. Returns each file's new document id.",
       inputSchema: {
         type: 'object',
         properties: {
           paths: {
             type: 'array',
             items: { type: 'string' },
-            description: 'Absolute or relative paths to files or directories on this machine',
+            description: 'Absolute or relative paths to files or folders on this computer.',
           },
-          folder: { type: 'string', description: 'Destination folder in the room (created as needed)' },
+          folder: { type: 'string', description: 'Folder in the room to put them in, such as Financials/2025. Missing folders are created.' },
           room: { type: 'string', description: ROOM_INPUT_DESCRIPTION },
         },
         required: ['paths'],
@@ -121,19 +123,20 @@ export function buildTools(
         const { client, roomId } = await context()
         const results = resultRows(await uploadAll(client, roomOf(args, roomId), items))
         const uploaded = results.filter((r) => r.ok).length
-        return { uploaded, failed: results.length - uploaded, results }
+        return withNote({ uploaded, failed: results.length - uploaded, results }, LINK_UPLOADS, uploaded > 0)
       },
     },
     {
       name: 'download_document',
-      annotations: { readOnlyHint: false },
+      title: 'Download a document',
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
       description:
-        "Download one document to a local directory and return the saved path. Requires a key that can download; every download lands on the deal's activity. A hidden folder, or the CLI's settings folder, is refused as the destination.",
+        "Saves one document's file to a folder on this computer and returns the saved path. A file already there is never replaced: the call fails instead. A hidden folder, or the folder that holds Mage's own settings, is refused as the destination. The download is recorded in the room's activity. Fails when the person's access doesn't include downloading, and when a name matches more than one document.",
       inputSchema: {
         type: 'object',
         properties: {
-          document: { type: 'string', description: 'The document: by id, name, or folder/name' },
-          destDir: { type: 'string', description: 'Local directory to save into (default: current directory)' },
+          document: { type: 'string', description: 'The document, by id, name, or folder/name.' },
+          destDir: { type: 'string', description: 'The folder on this computer to save into. Defaults to the current folder.' },
           room: { type: 'string', description: ROOM_INPUT_DESCRIPTION },
         },
         required: ['document'],

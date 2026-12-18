@@ -1,4 +1,5 @@
 import { CliError } from '../context'
+import type { McpToolAnnotations } from '../mcp'
 import shared from '../tool-schemas.json'
 
 type JsonSchema = Record<string, unknown> & {
@@ -6,11 +7,17 @@ type JsonSchema = Record<string, unknown> & {
   required?: string[]
 }
 
-/** The title and input schema of every tool Mage's remote MCP server also serves, under the same name. */
-export const SHARED_TOOLS = shared as Record<string, { title: string; inputSchema: JsonSchema }>
+interface SharedTool {
+  title: string
+  inputSchema: JsonSchema
+  annotations: McpToolAnnotations
+}
+
+/** The title, input schema and annotations of every tool Mage's remote MCP server also serves, under the same name. */
+export const SHARED_TOOLS = shared as Record<string, SharedTool>
 
 export const ROOM_INPUT_DESCRIPTION =
-  "The room's id, as list_rooms returns it. Leave out for the room chosen with `mage use` or MAGE_ROOM_ID."
+  "The room's id. Without it, the room already chosen on this computer is used."
 
 export const NO_ROOM_GIVEN = 'No deal is in use. Pass `room`, a deal id from list_rooms.'
 
@@ -19,16 +26,14 @@ export const NO_ROOM_GIVEN = 'No deal is in use. Pass `room`, a deal id from lis
  * `room` may be left out here, for the room this machine has chosen.
  */
 export function servedSchema(name: string): JsonSchema {
-  const tool = SHARED_TOOLS[name]
-  if (!tool) throw new Error(`No shared schema for ${name}`)
-  return withOptionalRoom(tool.inputSchema)
+  return withOptionalRoom(sharedTool(name).inputSchema)
 }
 
-/** The title the remote server gives a shared tool. */
-export function sharedTitle(name: string): string {
+/** The title, input schema and annotations the remote server gives a shared tool. */
+export function sharedTool(name: string): SharedTool {
   const tool = SHARED_TOOLS[name]
   if (!tool) throw new Error(`No shared schema for ${name}`)
-  return tool.title
+  return tool
 }
 
 export function withOptionalRoom(schema: JsonSchema): JsonSchema {

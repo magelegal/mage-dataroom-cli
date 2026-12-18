@@ -306,6 +306,7 @@ export class ApiError extends Error {
     readonly detail: string,
     readonly networkReason?: string,
     readonly retryAfterSeconds?: number,
+    readonly errorType?: string,
   ) {
     super(detail)
     this.name = 'ApiError'
@@ -707,6 +708,10 @@ export class MageClient {
     return this.request('PUT', `/projects/${segment(roomId)}/document-requests/${segment(requestId)}`, { json: changes })
   }
 
+  async deleteRequest(roomId: string, requestId: string): Promise<void> {
+    await this.request('DELETE', `/projects/${segment(roomId)}/document-requests/${segment(requestId)}`)
+  }
+
   listPeople(roomId: string): Promise<RoomPerson[]> {
     return this.request('GET', `/invitations/projects/${segment(roomId)}/collaborators`)
   }
@@ -892,7 +897,7 @@ export async function finishFirmChoice(
   }
 }
 
-function hasMessage(detail: unknown): detail is { message: string } {
+function hasMessage(detail: unknown): detail is { message: string; errorType?: string } {
   return (
     typeof detail === 'object' &&
     detail !== null &&
@@ -903,13 +908,14 @@ function hasMessage(detail: unknown): detail is { message: string } {
 
 async function toApiError(res: Response): Promise<ApiError> {
   let detail = res.statusText || `HTTP ${res.status}`
+  let errorType: string | undefined
   try {
     const data = (await res.json()) as { detail?: unknown }
     if (typeof data?.detail === 'string') detail = data.detail
-    else if (hasMessage(data?.detail)) detail = data.detail.message
+    else if (hasMessage(data?.detail)) ({ message: detail, errorType } = data.detail)
     else if (data?.detail != null) detail = JSON.stringify(data.detail)
   } catch {}
-  return new ApiError(res.status, detail, undefined, retryAfterSeconds(res))
+  return new ApiError(res.status, detail, undefined, retryAfterSeconds(res), errorType)
 }
 
 function retryAfterSeconds(res: Response): number | undefined {

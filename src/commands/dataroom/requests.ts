@@ -1,6 +1,7 @@
 import type { RequestChanges, RequestItem, RoomPerson } from '../../client'
 import { buildContext, CliError } from '../../context'
 import * as output from '../../output'
+import { confirm } from '../../prompt'
 
 /** The Request List in its own order: by request number, unnumbered requests last. */
 export function inListOrder(items: RequestItem[]): RequestItem[] {
@@ -288,4 +289,54 @@ export async function requestsEditCommand(
     return
   }
   output.success(`Updated "${itemLabel(updated)}".`)
+}
+
+function deleteQuestion(doomed: RequestItem[]): string {
+  if (doomed.length === 1) {
+    return `Delete request "${itemLabel(doomed[0]!)}"? You can't undo this.`
+  }
+  const lines = doomed.map((item) => `  "${itemLabel(item)}"`).join('\n')
+  return `Delete all of these requests?\n${lines}\nYou can't undo this.`
+}
+
+/**
+ * `mage requests rm <request...>`: delete requests from the Request List for good. Documents linked to them stay in the room.
+ * Every target is resolved before any is deleted, so a typo deletes nothing.
+ */
+export async function requestsRmCommand(
+  targets: string[],
+  opts: { force?: boolean; apiUrl?: string; json?: boolean },
+): Promise<void> {
+  const { client, roomId } = await buildContext(opts)
+  const items = await client.listRequests(roomId)
+  const doomed = [...new Set(targets.map((target) => resolveRequest(items, target)))]
+
+  await confirm(deleteQuestion(doomed), opts.force)
+
+  if (doomed.length === 1) {
+    const [only] = doomed as [RequestItem]
+    await client.deleteRequest(roomId, only.id)
+    if (opts.json) output.printJson(deletedRow(only))
+    else output.success(`Deleted "${itemLabel(only)}".`)
+    return
+  }
+
+  const results: unknown[] = []
+  for (const item of doomed) {
+    try {
+      await client.deleteRequest(roomId, item.id)
+      results.push(deletedRow(item))
+      output.success(`Deleted "${itemLabel(item)}".`)
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err)
+      results.push({ id: item.id, number: item.number, title: item.title, error })
+      output.failure(`"${itemLabel(item)}": ${error}`)
+      process.exitCode = 1
+    }
+  }
+  if (opts.json) output.printJson(results)
+}
+
+function deletedRow(item: RequestItem): Record<string, unknown> {
+  return { deleted: item.id, number: item.number, title: item.title }
 }

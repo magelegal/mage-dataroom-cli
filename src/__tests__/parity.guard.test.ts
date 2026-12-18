@@ -73,6 +73,7 @@ const TWINS: Twin[] = [
       assignedToUserId: '--owner',
     },
   },
+  { tool: 'delete_request', command: 'requests rm', inputs: { request: 'request' } },
   {
     tool: 'respond_to_request',
     command: 'requests respond',
@@ -127,6 +128,7 @@ const OPTIONS_WITHOUT_AN_INPUT: Record<string, string> = {
   'mage --api-url': 'the MCP server takes it when it starts',
   'mage --version': 'the MCP handshake carries the version',
   'rm --force': 'answers a question only a terminal asks; an MCP client asks its own',
+  'requests rm --force': 'answers a question only a terminal asks; an MCP client asks its own',
   'rm --yes': 'the name --force had before, kept out of the help for scripts that use it',
   'rm --folder': 'deletes only an empty folder, as delete_folder does without includeDocuments; kept for scripts that use it',
 }

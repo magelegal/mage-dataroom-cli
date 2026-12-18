@@ -9,7 +9,7 @@ import { mcpCommand } from './commands/dataroom/mcp'
 import { mkdirCommand } from './commands/dataroom/mkdir'
 import { peopleCommand } from './commands/dataroom/people'
 import { queryCommand } from './commands/dataroom/query'
-import { requestsAddCommand, requestsCommand, requestsEditCommand } from './commands/dataroom/requests'
+import { requestsAddCommand, requestsCommand, requestsEditCommand, requestsRmCommand } from './commands/dataroom/requests'
 import { requestsRespondCommand } from './commands/dataroom/respond'
 import { rmCommand, undoCommand } from './commands/dataroom/rm'
 import { roomsCommand } from './commands/dataroom/rooms'
@@ -257,6 +257,20 @@ requests
     ),
   )
   .action((request, files, _opts, cmd) => run(() => requestsRespondCommand(request, files, cmd.optsWithGlobals())))
+
+requests
+  .command('rm')
+  .argument('<request...>', 'The number (e.g. 2.3) or id of each request, from `mage requests`')
+  .option('-f, --force', 'Delete without asking first')
+  .description("Delete requests for good. You can't undo this. Documents linked to them stay in the room")
+  .addHelpText(
+    'after',
+    examples(
+      'mage requests rm 2.3',
+      'mage requests rm 2.3 2.4 -f',
+    ),
+  )
+  .action((targets, _opts, cmd) => run(() => requestsRmCommand(targets, cmd.optsWithGlobals())))
 
 program
   .command('ls')

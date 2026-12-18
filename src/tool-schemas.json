@@ -13,7 +13,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 100,
-          "description": "How many to return, at most 100."
+          "description": "How many to return, at most 100. Defaults to 100."
         }
       },
       "examples": [
@@ -23,6 +23,11 @@
           "limit": 100
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
     }
   },
   "list_documents": {
@@ -32,7 +37,7 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         },
         "folder": {
           "type": "string",
@@ -47,7 +52,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 100,
-          "description": "How many to return, at most 100."
+          "description": "How many to return, at most 100. Defaults to 100."
         }
       },
       "required": [
@@ -63,6 +68,11 @@
           "limit": 50
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
     }
   },
   "create_folder": {
@@ -72,7 +82,7 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         },
         "folderPath": {
           "type": "string",
@@ -90,6 +100,12 @@
           "folderPath": "Financials/2025"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false,
+      "idempotentHint": true
     }
   },
   "get_download_url": {
@@ -99,7 +115,7 @@
       "properties": {
         "document_id": {
           "type": "string",
-          "description": "The document's id, as list_documents returns it."
+          "description": "The document's id."
         }
       },
       "required": [
@@ -110,6 +126,11 @@
           "document_id": "<id>"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
     }
   },
   "delete_document": {
@@ -119,7 +140,7 @@
       "properties": {
         "document_id": {
           "type": "string",
-          "description": "The document's id, as list_documents returns it."
+          "description": "The document's id."
         }
       },
       "required": [
@@ -130,6 +151,11 @@
           "document_id": "<id>"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
     }
   },
   "delete_folder": {
@@ -139,7 +165,7 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         },
         "folderPath": {
           "type": "string",
@@ -148,7 +174,7 @@
         },
         "includeDocuments": {
           "type": "boolean",
-          "description": "Also delete every document in the folder and its subfolders. Set it only when the person asked for the folder's documents to go as well."
+          "description": "Whether to delete the documents in the folder and its subfolders too. Without it, a folder that holds documents is refused."
         }
       },
       "required": [
@@ -166,6 +192,11 @@
           "includeDocuments": true
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
     }
   },
   "undo_delete": {
@@ -175,11 +206,11 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         },
         "deletion_id": {
           "type": "string",
-          "description": "The deletionId the delete's answer carried."
+          "description": "The deletionId the delete returned."
         }
       },
       "required": [
@@ -192,6 +223,11 @@
           "deletion_id": "<id>"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
     }
   },
   "list_requests": {
@@ -201,7 +237,7 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         },
         "skip": {
           "type": "integer",
@@ -212,7 +248,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 100,
-          "description": "How many to return, at most 100."
+          "description": "How many to return, at most 100. Defaults to 100."
         }
       },
       "required": [
@@ -227,6 +263,11 @@
           "skip": 100
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
     }
   },
   "create_request": {
@@ -236,7 +277,7 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         },
         "title": {
           "type": "string",
@@ -245,11 +286,11 @@
         },
         "description": {
           "type": "string",
-          "description": "What the request asks for, in a sentence. Leave out to use the title."
+          "description": "What the request asks for, in a sentence. Without it, the title is used."
         },
         "category": {
           "type": "string",
-          "description": "The category to file it under."
+          "description": "The category to file it under, such as Corporate."
         },
         "priority": {
           "type": "string",
@@ -259,7 +300,7 @@
             "medium",
             "low"
           ],
-          "description": "How urgent the request is, most urgent first. Leave out for medium, which Mage shows as Moderate."
+          "description": "How urgent the request is, most urgent first. Without it, medium, which Mage shows as Moderate."
         }
       },
       "required": [
@@ -279,6 +320,11 @@
           "priority": "high"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
     }
   },
   "respond_to_request": {
@@ -288,11 +334,11 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         },
         "request": {
           "type": "string",
-          "description": "The request's id, as list_requests returns it."
+          "description": "The request's id."
         },
         "documents": {
           "type": "array",
@@ -301,7 +347,7 @@
           },
           "minItems": 1,
           "maxItems": 500,
-          "description": "Ids of documents in the room to link, as list_documents returns them."
+          "description": "The ids of documents in the room to link."
         },
         "text": {
           "type": "string",
@@ -309,7 +355,7 @@
         },
         "received": {
           "type": "boolean",
-          "description": "With text: the response answers the request, so mark it Received."
+          "description": "With text: true marks the request Received."
         }
       },
       "required": [
@@ -331,6 +377,11 @@
           "received": true
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
     }
   },
   "update_request": {
@@ -340,11 +391,11 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         },
         "request": {
           "type": "string",
-          "description": "The request's id, as list_requests returns it."
+          "description": "The request's id."
         },
         "title": {
           "type": "string",
@@ -359,7 +410,7 @@
         "category": {
           "type": "string",
           "minLength": 1,
-          "description": "The category to move it to, exactly as list_requests shows one. A category the list doesn't have starts a new one."
+          "description": "The category to move it to. One spelled exactly like a category on the list moves it there; any other starts a new category."
         },
         "priority": {
           "type": "string",
@@ -381,14 +432,14 @@
             "under_review",
             "not_applicable"
           ],
-          "description": "Where the request stands. Mage shows partial as In progress and not_applicable as N/A; requested reopens a request. received and partial need a linked document or a written response, either already on the request or sent as responseText in this call."
+          "description": "Where the request stands. Mage shows partial as In progress and not_applicable as N/A. not_applicable closes a request and keeps it on the list; requested reopens one. received and partial need a linked document or a written response, either already on the request or sent as responseText in the same call."
         },
         "responseText": {
           "type": [
             "string",
             "null"
           ],
-          "description": "The written response, replacing the earlier one. null clears it. The status stays as it is unless you send status too."
+          "description": "The written response, replacing the earlier one. null clears it. The status stays as it is unless status is sent too."
         },
         "dueDate": {
           "type": [
@@ -416,7 +467,7 @@
             "string",
             "null"
           ],
-          "description": "The owner: the id of someone list_people shows with dealTeam true. null leaves the request with no owner."
+          "description": "The owner, by user id: someone in the room whose dealTeam is true. null leaves the request with no owner."
         }
       },
       "required": [
@@ -439,6 +490,42 @@
           "receivedDay": null
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  "delete_request": {
+    "title": "Delete a request",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "description": "The room's id."
+        },
+        "request": {
+          "type": "string",
+          "description": "The request's id."
+        }
+      },
+      "required": [
+        "room",
+        "request"
+      ],
+      "examples": [
+        {
+          "room": "<id>",
+          "request": "<id>"
+        }
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
     }
   },
   "list_people": {
@@ -448,7 +535,7 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         }
       },
       "required": [
@@ -459,6 +546,11 @@
           "room": "<id>"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
     }
   },
   "search_source": {
@@ -494,7 +586,7 @@
         },
         "cursor": {
           "type": "string",
-          "description": "The cursor from the previous page, for the next one."
+          "description": "The nextCursor the previous page returned."
         }
       },
       "required": [
@@ -512,6 +604,11 @@
           "kinds": "files"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
     }
   },
   "browse_source": {
@@ -532,7 +629,7 @@
         },
         "folder_id": {
           "type": "string",
-          "description": "The folder's id, from search_source or an earlier browse_source."
+          "description": "The folder's id in that account."
         }
       },
       "required": [
@@ -547,10 +644,15 @@
           "folder_id": "<id>"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
     }
   },
   "connect_source": {
-    "title": "Connect a source",
+    "title": "Get a link to connect a source",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -574,6 +676,11 @@
           "provider": "dropbox"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
     }
   },
   "import_folders": {
@@ -583,7 +690,7 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         },
         "provider": {
           "type": "string",
@@ -605,19 +712,19 @@
             "properties": {
               "folder_id": {
                 "type": "string",
-                "description": "The folder's id, from search_source or browse_source."
+                "description": "The folder's id in that account."
               },
               "folder_path": {
                 "type": "string",
-                "description": "The folder's path, as search_source or browse_source shows it. With it, the folder arrives in the room under its own name; without it, only what is inside it arrives."
+                "description": "The folder's path in that account. With it, the folder arrives in the room under its own name; without it, only what is inside it arrives."
               },
               "folder_name": {
                 "type": "string",
-                "description": "The folder's name."
+                "description": "The folder's name, shown for this import in Mage."
               },
               "include_subfolders": {
                 "type": "boolean",
-                "description": "Also copy its subfolders (the default)."
+                "description": "Whether to copy its subfolders too. Defaults to true."
               }
             },
             "required": [
@@ -627,7 +734,7 @@
         },
         "into": {
           "type": "string",
-          "description": "Folder in the room to put them in, such as Financials/2025. Missing folders are made. Leave out for the top of the room."
+          "description": "Folder in the room to put them in, such as Financials/2025. Missing folders are created. Without it, they go to the top of the room."
         }
       },
       "required": [
@@ -661,6 +768,11 @@
           "into": "Financials"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
     }
   },
   "import_files": {
@@ -670,7 +782,7 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         },
         "provider": {
           "type": "string",
@@ -692,11 +804,11 @@
             "properties": {
               "file_id": {
                 "type": "string",
-                "description": "The file's id, from search_source or browse_source."
+                "description": "The file's id in that account."
               },
               "name": {
                 "type": "string",
-                "description": "The file's name, used to name it if it can't be fetched."
+                "description": "The file's name, shown if the file can't be fetched."
               }
             },
             "required": [
@@ -706,7 +818,7 @@
         },
         "into": {
           "type": "string",
-          "description": "Folder in the room to put them in, such as Financials/2025. Missing folders are made. Leave out for the top of the room."
+          "description": "Folder in the room to put them in, such as Financials/2025. Missing folders are created. Without it, they go to the top of the room."
         }
       },
       "required": [
@@ -727,6 +839,11 @@
           "into": "Real Estate"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": true
     }
   },
   "list_imports": {
@@ -736,7 +853,7 @@
       "properties": {
         "room": {
           "type": "string",
-          "description": "The room's id, as list_rooms returns it."
+          "description": "The room's id."
         }
       },
       "required": [
@@ -747,6 +864,11 @@
           "room": "<id>"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
     }
   },
   "get_import": {
@@ -756,7 +878,7 @@
       "properties": {
         "import_id": {
           "type": "string",
-          "description": "The import's id, from import_folders, import_files or list_imports."
+          "description": "The import's id, which other answers call workflowId."
         }
       },
       "required": [
@@ -767,6 +889,11 @@
           "import_id": "<id>"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
     }
   },
   "query": {
@@ -776,7 +903,7 @@
       "properties": {
         "sql": {
           "type": "string",
-          "description": "One SELECT statement in DuckDB SQL, version 2.0, over the tables above."
+          "description": "One SELECT, DESCRIBE or SUMMARIZE statement in DuckDB SQL, version 2.0, over the tables listed in the description."
         }
       },
       "required": [
@@ -790,6 +917,11 @@
           "sql": "SELECT detected_document_type, count(*) AS n FROM documents WHERE room_id = '<id>' GROUP BY ALL ORDER BY n DESC LIMIT 20"
         }
       ]
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": false
     }
   }
 }

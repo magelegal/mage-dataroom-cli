@@ -8,6 +8,7 @@ import { importFilesCommand, importFoldersCommand, importsCommand } from '../com
 import { McpServer } from '../mcp'
 import { setJsonMode } from '../output'
 import shared from '../tool-schemas.json'
+import { AFTER_CONNECTING, CONNECT_LINK, FOLLOW_IMPORT, SEVERAL_RESULTS } from '../tools/notes'
 import { withOptionalRoom } from '../tools/schemas'
 
 const API = 'https://api.example.com'
@@ -55,8 +56,10 @@ beforeEach(() => {
     calls.push(call)
     const path = new URL(call.url).pathname
     if (path === '/api/v1/data-room/search-by-slug/sharepoint') {
-      if (!connected) return Response.json({ detail: NOT_CONNECTED }, { status: 404 })
-      return Response.json({ hits: [{ kind: 'folder', folder: DILIGENCE, ancestors: [] }], nextCursor: null })
+      if (!connected) return Response.json({ detail: { message: NOT_CONNECTED, errorType: 'provider_auth' } }, { status: 400 })
+      const hits = [{ kind: 'folder', folder: DILIGENCE, ancestors: [] }]
+      const again = new URL(call.url).searchParams.get('q') === 'Dil' ? hits : []
+      return Response.json({ hits: [...hits, ...again], nextCursor: null })
     }
     if (path === '/api/v1/data-room/me/connections/authorize') {
       return Response.json({ url: 'https://connect.example.com/sharepoint' })
@@ -139,6 +142,7 @@ test('an agent finds a SharePoint folder by name, imports it into the room, and 
 
   const found = JSON.parse((await call(srv, 'search_source', { provider: 'sharepoint', query: 'Diligence', kinds: 'folders' })).text)
   expect(found.hits[0].folder.id).toBe('fld-7')
+  expect(found.note).toBeUndefined()
   expect(calls[0]!.url).toBe(`${API}/api/v1/data-room/search-by-slug/sharepoint?q=Diligence&kinds=folders`)
 
   const started = JSON.parse(
@@ -147,6 +151,7 @@ test('an agent finds a SharePoint folder by name, imports it into the room, and 
       folders: [{ folder_id: 'fld-7', folder_path: DILIGENCE.path }, { folder_id: 'fld-locked' }],
     })).text,
   )
+  expect(started.note).toBe(FOLLOW_IMPORT)
   expect(started.folders).toEqual([
     { input: { folder_id: 'fld-7', folder_path: DILIGENCE.path }, result: { workflowId: 'imp-1', fileCount: 214, message: 'Import started' } },
     { input: { folder_id: 'fld-locked' }, error: 'This folder is a site. Open it and import a library.' },
@@ -168,15 +173,21 @@ test('an agent finds a SharePoint folder by name, imports it into the room, and 
   expect([result.syncedFiles, result.failures.map((f: { fileName: string }) => f.fileName)]).toEqual([212, ['Lease.pdf', 'Model.xlsm']])
 })
 
+test('an agent is told when more than one folder fits the name it searched for', async () => {
+  const found = JSON.parse((await call(agent(), 'search_source', { provider: 'sharepoint', query: 'Dil' })).text)
+
+  expect([found.hits.length, found.note]).toEqual([2, SEVERAL_RESULTS])
+})
+
 test('when SharePoint is not connected the agent reads why, and gets the link to connect it', async () => {
   connected = false
   const srv = agent()
 
   const refused = await call(srv, 'search_source', { provider: 'sharepoint', query: 'Diligence' })
-  expect(refused).toEqual({ text: NOT_CONNECTED, isError: true })
+  expect(refused).toEqual({ text: `${NOT_CONNECTED} ${CONNECT_LINK}`, isError: true })
 
   const link = JSON.parse((await call(srv, 'connect_source', { provider: 'sharepoint' })).text)
-  expect(link.url).toBe('https://connect.example.com/sharepoint')
+  expect(link).toEqual({ url: 'https://connect.example.com/sharepoint', note: AFTER_CONNECTING })
   expect(JSON.parse(String(calls.at(-1)!.body))).toEqual({ providerSlug: 'sharepoint' })
 })
 

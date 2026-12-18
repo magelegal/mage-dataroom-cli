@@ -3,7 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { peopleCommand } from '../commands/dataroom/people'
-import { requestsAddCommand, requestsCommand, requestsEditCommand } from '../commands/dataroom/requests'
+import {
+  requestsAddCommand,
+  requestsCommand,
+  requestsEditCommand,
+  requestsRmCommand,
+} from '../commands/dataroom/requests'
 import { requestsRespondCommand } from '../commands/dataroom/respond'
 
 const ENV_KEYS = ['MAGE_API_KEY', 'MAGE_ROOM_ID', 'MAGE_API_URL', 'XDG_CONFIG_HOME']
@@ -98,6 +103,11 @@ beforeEach(() => {
     const edit = path.match(/\/projects\/room1\/document-requests\/([^/]+)$/)
     if (edit && call.method === 'PUT') {
       return json({ ...list.find((i) => i.id === edit[1])!, ...JSON.parse(String(call.body)) })
+    }
+    if (edit && call.method === 'DELETE') {
+      if (!list.some((i) => i.id === edit[1])) return Response.json({ detail: 'Document request not found' }, { status: 404 })
+      list = list.filter((i) => i.id !== edit[1])
+      return new Response(null, { status: 204 })
     }
     const answer = path.match(/\/projects\/room1\/document-requests\/([^/]+)\/status$/)
     if (answer && call.method === 'PUT') {
@@ -419,4 +429,59 @@ test.each([
 ])('edit with %p says what would be accepted, and sends nothing', async (edits, message) => {
   await expect(requestsEditCommand('1.2', edits)).rejects.toThrow(message)
   expect(calls).toEqual([])
+})
+
+const left = () => list.map((item) => item.id).sort()
+
+test('rm asks first and says it is final, so without -f in a shell nobody types in nothing is deleted', async () => {
+  await expect(requestsRmCommand(['1.2'], {})).rejects.toThrow(
+    'Delete request "1.2 Bylaws"? You can\'t undo this.\nRefusing in a non-interactive shell. Run it again with -f to confirm.',
+  )
+  await expect(requestsRmCommand(['1.2', 'req-plan'], {})).rejects.toThrow(
+    'Delete all of these requests?\n  "1.2 Bylaws"\n  "2.1 Equity Incentive Plan"\nYou can\'t undo this.',
+  )
+  expect(calls.every((c) => c.method === 'GET')).toBe(true)
+})
+
+test('rm -f deletes the requests named by number or id, each once, and leaves the rest', async () => {
+  await requestsRmCommand(['1.2'], { force: true })
+  expect(strip(stderr.join(''))).toBe('✓ Deleted "1.2 Bylaws".\n')
+  expect(left()).toEqual(['req-charter', 'req-loans', 'req-plan'])
+
+  await requestsRmCommand(['2.1', 'req-plan', 'req-loans'], { force: true, json: true })
+
+  expect(JSON.parse(stdout.join(''))).toEqual([
+    { deleted: 'req-plan', number: '2.1', title: 'Equity Incentive Plan' },
+    { deleted: 'req-loans', number: '3.1', title: 'Every loan agreement' },
+  ])
+  expect(left()).toEqual(['req-charter'])
+})
+
+test('rm deletes nothing when one target is not on the list or its number is shared', async () => {
+  list.push(wireItem({ id: 'req-buyer', title: 'Buyer charter', number: { group: 1, row: 3 }, groupNumber: { group: 1, row: 1 }, groupName: 'Buyer A' }))
+  const before = left()
+
+  await expect(requestsRmCommand(['1.2', '9.9'], { force: true })).rejects.toThrow('No request "9.9" on the Request List.')
+  await expect(requestsRmCommand(['1.2', '1.1'], { force: true })).rejects.toThrow(
+    "More than one request has the number 1.1. Use an id instead:\n" +
+      '  req-charter  1.1 Certificate of Incorporation\n' +
+      "  req-buyer  1.3 Buyer charter · Buyer A's 1.1",
+  )
+  expect(left()).toEqual(before)
+})
+
+test('rm goes on past a request it could not delete, says why, and exits with an error', async () => {
+  const route = globalThis.fetch
+  globalThis.fetch = (async (url: unknown, init?: RequestInit) =>
+    init?.method === 'DELETE' && String(url).endsWith('/req-bylaws')
+      ? Response.json({ detail: "This API key can't delete documents, folders or requests." }, { status: 403 })
+      : route(url as string, init)) as typeof fetch
+
+  await requestsRmCommand(['1.2', '2.1'], { force: true })
+
+  expect(strip(stderr.join(''))).toBe(
+    `✗ "1.2 Bylaws": This API key can't delete documents, folders or requests.\n✓ Deleted "2.1 Equity Incentive Plan".\n`,
+  )
+  expect(process.exitCode).toBe(1)
+  expect(left()).toEqual(['req-bylaws', 'req-charter', 'req-loans'])
 })

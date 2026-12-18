@@ -7,6 +7,7 @@ import { type DocumentSummary, FORCE_HINT, MageClient } from '../client'
 import type { RunContext } from '../context'
 import { McpServer, type McpTool } from '../mcp'
 import { buildTools } from '../commands/dataroom/mcp'
+import { OWNERS, UNDO_WITH } from '../tools/notes'
 import { NO_ROOM_GIVEN } from '../tools/schemas'
 import { INCLUDE_DOCUMENTS_HINT, NO_ANSWER, NO_CHANGE, ONE_ANSWER } from '../tools/shared'
 import { isRelayPinned, resetRelayPin } from '../commands/dataroom/transport'
@@ -66,6 +67,58 @@ test('notifications get no response', async () => {
   expect(raw).toBeNull()
 })
 
+const ONLY_READS = [
+  'browse_source',
+  'get_download_url',
+  'get_import',
+  'list_documents',
+  'list_imports',
+  'list_people',
+  'list_requests',
+  'list_rooms',
+  'query',
+  'search_source',
+]
+
+const PRODUCTS_AND_PROGRAMS = [
+  'Anthropic', 'ChatGPT', 'CLI', 'Claude', 'Codex', 'Copilot', 'Cursor', 'Gemini', 'MCP', 'OpenAI', 'curl', 'mage',
+  'npm', 'npx', 'wget',
+]
+const TOOLS_ONLY_ON_THE_HOSTED_SERVER = [
+  'cancel_upload', 'finish_upload', 'import_attachments', 'sign_upload', 'start_upload',
+]
+
+function saidIn(schema: unknown): string[] {
+  if (Array.isArray(schema)) return schema.flatMap(saidIn)
+  if (typeof schema !== 'object' || schema === null) return []
+  const { title, description } = schema as Record<string, unknown>
+  const own = [title, description].filter((text): text is string => typeof text === 'string')
+  return [...own, ...Object.entries(schema).flatMap(([key, value]) => (key === 'examples' ? [] : saidIn(value)))]
+}
+
+test('every tool has a title, and its text says what it does without naming another tool, a product or a program', async () => {
+  const srv = server(buildTools({}, async () => stubContext()))
+  const hello = await roundTrip(srv, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+  const listed = await roundTrip(srv, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
+  const tools = (listed!.result as { tools: McpTool[] }).tools
+  const names = [...tools.map((tool) => tool.name), ...TOOLS_ONLY_ON_THE_HOSTED_SERVER, ...PRODUCTS_AND_PROGRAMS]
+  const namedIn = (texts: string[], own: string[] = []) => {
+    const words = new Set(texts.join(' ').match(/\w+/g))
+    return names.filter((name) => words.has(name) && !own.includes(name))
+  }
+
+  expect(tools.filter((tool) => !tool.title).map((tool) => tool.name)).toEqual([])
+  expect(
+    tools
+      .map((tool) => ({
+        tool: tool.name,
+        names: namedIn(saidIn(tool), [tool.name, ...Object.keys(tool.inputSchema.properties as object)]),
+      }))
+      .filter((found) => found.names.length > 0),
+  ).toEqual([])
+  expect(namedIn([(hello!.result as { instructions?: string }).instructions ?? ''])).toEqual([])
+})
+
 test('tools/list tells the client which data room tools only read', async () => {
   const res = await roundTrip(server(buildTools({}, async () => stubContext())), {
     jsonrpc: '2.0',
@@ -74,15 +127,11 @@ test('tools/list tells the client which data room tools only read', async () => 
   })
   const tools = (res!.result as { tools: { name: string; annotations?: Record<string, boolean> }[] }).tools
   const hints = Object.fromEntries(tools.map((t) => [t.name, t.annotations]))
-  expect(hints.list_documents).toEqual({ readOnlyHint: true, openWorldHint: false })
-  expect(hints.list_requests).toEqual({ readOnlyHint: true, openWorldHint: false })
-  expect(hints.list_people).toEqual({ readOnlyHint: true, openWorldHint: false })
   expect(hints.update_request).toEqual({ readOnlyHint: false, destructiveHint: true, openWorldHint: false })
-  expect(hints.search_source).toEqual({ readOnlyHint: true, openWorldHint: true })
-  expect(hints.import_folders).toEqual({ readOnlyHint: false, destructiveHint: false, openWorldHint: true })
-  expect(hints.upload_documents).toEqual({ readOnlyHint: false, destructiveHint: false, openWorldHint: true })
-  expect(hints.download_document?.readOnlyHint).toBe(false)
-  expect(hints.query).toEqual({ readOnlyHint: true, openWorldHint: false })
+  expect(hints.search_source).toEqual({ readOnlyHint: true, destructiveHint: false, openWorldHint: true })
+  expect(hints.upload_documents).toEqual({ readOnlyHint: false, destructiveHint: true, openWorldHint: true })
+  expect(tools.filter((t) => t.annotations?.readOnlyHint).map((t) => t.name).toSorted()).toEqual(ONLY_READS)
+  expect(tools.filter((t) => t.annotations?.destructiveHint === t.annotations?.readOnlyHint)).toEqual([])
 })
 
 async function withRoutes<T>(
@@ -213,6 +262,7 @@ test('an agent finds a person, edits only what it names on a request, and clears
 
       expect(listed).toEqual({
         people: [{ id: 'user-jordan', fullName: 'Jordan Lee', email: 'jordan@example.com', dealTeam: true }],
+        note: OWNERS,
       })
       expect([calls[1]!.method, calls[1]!.url]).toEqual([
         'PUT',
@@ -236,6 +286,26 @@ test('an agent finds a person, edits only what it names on a request, and clears
         '`requestedDay` can be changed but not cleared.',
       )
       expect(calls).toHaveLength(3)
+    },
+  )
+})
+
+test('an agent deletes one request per call, and hears the reason when it may not', async () => {
+  const refusal = "This API key can't delete documents, folders or requests. In Settings, API keys, make a key that can."
+  await withRoutes(
+    (call) =>
+      call.url.endsWith('/req-1') ? new Response(null, { status: 204 }) : Response.json({ detail: refusal }, { status: 403 }),
+    async (tools, calls) => {
+      const remove = toolByName(tools, 'delete_request')
+
+      expect(await remove.handler({ request: 'req-1' })).toEqual({ deleted: 'req-1' })
+      await expect(remove.handler({ room: 'room-2', request: 'req-2' })).rejects.toThrow(refusal)
+      await expect(remove.handler({})).rejects.toThrow('Pass `request`.')
+      expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+        `DELETE ${API}/api/v1/projects/room-1/document-requests/req-1`,
+        `DELETE ${API}/api/v1/projects/room-2/document-requests/req-2`,
+      ])
+      expect(remove.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, openWorldHint: false })
     },
   )
 })
@@ -864,6 +934,7 @@ test('an agent deletes one thing per call, a folder with its documents only when
         deletionId: 'del-1',
         documentCount: 3,
         undoForSeconds: 600,
+        note: UNDO_WITH,
       })
       expect(undone).toEqual({ deletionId: 'del-1', status: 'undone', documentCount: 3, folderCount: 1 })
       expect(calls.map((c) => c.method)).toEqual(['DELETE', 'DELETE', 'DELETE', 'POST'])
